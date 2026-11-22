@@ -32,64 +32,114 @@ func (s *Server) handleMCPTools(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// handleSavingsSummary returns cost savings summary
+// handleSavingsSummary returns real cost savings summary from cost_savings and request_logs.
 func (s *Server) handleSavingsSummary(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	// Get stats from database
-	var totalRequests int
+	var totalRequests, cachedRequests int
 	var totalTokens int64
-	s.db.Conn().QueryRow("SELECT COUNT(*), COALESCE(SUM(input_tokens + output_tokens), 0) FROM access_logs").Scan(&totalRequests, &totalTokens)
+	_ = s.db.Conn().QueryRow(
+		"SELECT COUNT(*), COALESCE(SUM(cached), 0), COALESCE(SUM(input_tokens + output_tokens), 0) FROM request_logs",
+	).Scan(&totalRequests, &cachedRequests, &totalTokens)
 
-	// Calculate estimated savings (simplified)
-	estimatedSavings := float64(totalTokens) * 0.000002 // $2 per 1M tokens average
+	breakdown := map[string]float64{
+		"compression": 0,
+		"routing":     0,
+		"cache":       0,
+		"free_tier":   0,
+	}
+	var totalSavings float64
+	if rows, err := s.db.Conn().Query(
+		"SELECT category, COALESCE(SUM(savings_usd), 0) FROM cost_savings GROUP BY category",
+	); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var cat string
+			var usd float64
+			if rows.Scan(&cat, &usd) == nil {
+				if cat == "free" {
+					cat = "free_tier"
+				}
+				breakdown[cat] += usd
+				totalSavings += usd
+			}
+		}
+	}
 
 	json.NewEncoder(w).Encode(map[string]any{
-		"total_savings":  estimatedSavings,
-		"total_requests": totalRequests,
-		"total_tokens":   totalTokens,
-		"breakdown": map[string]any{
-			"compression": estimatedSavings * 0.4,
-			"routing":     estimatedSavings * 0.3,
-			"cache":       estimatedSavings * 0.2,
-			"free_tier":   estimatedSavings * 0.1,
-		},
+		"total_savings":   totalSavings,
+		"total_requests":  totalRequests,
+		"cached_requests": cachedRequests,
+		"total_tokens":    totalTokens,
+		"breakdown":       breakdown,
 	})
 }
 
-// handleSavingsHistory returns savings history
+// handleSavingsHistory returns daily cost savings history from cost_savings (with request_logs volume).
 func (s *Server) handleSavingsHistory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
-	rows, err := s.db.Conn().Query(`
-		SELECT DATE(timestamp) as date, COUNT(*) as requests, SUM(input_tokens + output_tokens) as tokens
-		FROM access_logs
-		GROUP BY DATE(timestamp)
-		ORDER BY date DESC
+	byDate := map[string]map[string]any{}
+	if rows, err := s.db.Conn().Query(`
+		SELECT date(created_at) as d, COUNT(*) as requests, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens
+		FROM request_logs
+		GROUP BY date(created_at)
+		ORDER BY d DESC
 		LIMIT 30
-	`)
-	if err != nil {
-		json.NewEncoder(w).Encode(map[string]any{"history": []any{}})
-		return
-	}
-	defer rows.Close()
-
-	var history []map[string]any
-	for rows.Next() {
-		var date string
-		var requests int
-		var tokens int64
-		rows.Scan(&date, &requests, &tokens)
-		history = append(history, map[string]any{
-			"date":     date,
-			"requests": requests,
-			"tokens":   tokens,
-			"savings":  float64(tokens) * 0.000002,
-		})
+	`); err == nil {
+		for rows.Next() {
+			var date string
+			var requests int
+			var tokens int64
+			if rows.Scan(&date, &requests, &tokens) == nil && date != "" {
+				byDate[date] = map[string]any{
+					"date":     date,
+					"requests": requests,
+					"tokens":   tokens,
+					"savings":  0.0,
+				}
+			}
+		}
+		rows.Close()
 	}
 
-	if history == nil {
-		history = []map[string]any{}
+	if rows, err := s.db.Conn().Query(`
+		SELECT date(timestamp) as d, COALESCE(SUM(savings_usd), 0)
+		FROM cost_savings
+		GROUP BY date(timestamp)
+		ORDER BY d DESC
+		LIMIT 30
+	`); err == nil {
+		for rows.Next() {
+			var date string
+			var savings float64
+			if rows.Scan(&date, &savings) == nil && date != "" {
+				if entry, ok := byDate[date]; ok {
+					entry["savings"] = savings
+				} else {
+					byDate[date] = map[string]any{
+						"date":     date,
+						"requests": 0,
+						"tokens":   0,
+						"savings":  savings,
+					}
+				}
+			}
+		}
+		rows.Close()
+	}
+
+	history := make([]map[string]any, 0, len(byDate))
+	for _, entry := range byDate {
+		history = append(history, entry)
+	}
+	// Sort descending by date string (YYYY-MM-DD)
+	for i := 0; i < len(history); i++ {
+		for j := i + 1; j < len(history); j++ {
+			if history[i]["date"].(string) < history[j]["date"].(string) {
+				history[i], history[j] = history[j], history[i]
+			}
+		}
 	}
 
 	json.NewEncoder(w).Encode(map[string]any{"history": history})

@@ -153,29 +153,9 @@ func (t *Tracker) initSchema() {
 }
 
 func (t *Tracker) loadPricing() {
-	defaults := map[string]ModelPrice{
-		"gpt-4o":                    {2.50, 10.00},
-		"gpt-4o-mini":               {0.15, 0.60},
-		"gpt-4-turbo":               {10.00, 30.00},
-		"o1":                        {15.00, 60.00},
-		"o1-mini":                   {3.00, 12.00},
-		"claude-sonnet-4-20250514":  {3.00, 15.00},
-		"claude-opus-4-20250514":    {15.00, 75.00},
-		"claude-haiku-3-5":          {0.80, 4.00},
-		"deepseek-v4-pro":           {0.55, 2.20},
-		"deepseek-v3":               {0.27, 1.10},
-		"deepseek-r1":               {0.55, 2.19},
-		"gemini-2.5-pro":            {1.25, 10.00},
-		"gemini-2.5-flash":          {0.15, 0.60},
-		"llama-3.3-70b":             {0.35, 0.40},
-		"llama-3.1-405b":            {1.00, 1.00},
-		"mistral-large-2":           {2.00, 6.00},
-		"mistral-small":             {0.10, 0.30},
-		"qwen-2.5-72b":              {0.30, 0.60},
-	}
-	for k, v := range defaults {
-		if _, ok := t.pricing[k]; !ok {
-			t.pricing[k] = v
+	for _, p := range DefaultPricingTable {
+		if _, ok := t.pricing[p.Model]; !ok {
+			t.pricing[p.Model] = ModelPrice{InputPrice: p.InputPrice, OutputPrice: p.OutputPrice}
 		}
 	}
 }
@@ -187,14 +167,17 @@ func (t *Tracker) RegisterPricing(modelID string, price ModelPrice) {
 	t.pricing[modelID] = price
 }
 
-// Record logs a cost entry.
+// Record logs a cost entry, falling back to normalized DefaultPricingTable
+// lookups when no exact override is registered.
 func (t *Tracker) Record(model, connID string, inputTokens, outputTokens int) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	price, ok := t.pricing[model]
-	if !ok {
-		price = ModelPrice{0, 0}
+	if !ok && t.calc != nil {
+		if mp, found := t.calc.pricing.Get(model); found {
+			price = ModelPrice{InputPrice: mp.InputPrice, OutputPrice: mp.OutputPrice}
+		}
 	}
 	inputCost := float64(inputTokens) / 1_000_000 * price.InputPrice
 	outputCost := float64(outputTokens) / 1_000_000 * price.OutputPrice

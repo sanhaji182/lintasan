@@ -39,6 +39,13 @@ type RequestCost struct {
 
 // CalculateCost computes the cost for a request with given token counts.
 func (c *Calculator) CalculateCost(model string, inputTokens, outputTokens int) RequestCost {
+	return c.CalculateCostWithCache(model, inputTokens, outputTokens, 0)
+}
+
+// CalculateCostWithCache computes request cost accounting for prompt-cached
+// input tokens (billed at CachedInputPrice when configured, otherwise 50% of
+// InputPrice as a conservative default).
+func (c *Calculator) CalculateCostWithCache(model string, inputTokens, outputTokens, cachedTokens int) RequestCost {
 	price, ok := c.pricing.Get(model)
 	if !ok {
 		return RequestCost{
@@ -47,7 +54,18 @@ func (c *Calculator) CalculateCost(model string, inputTokens, outputTokens int) 
 			OutputTokens: outputTokens,
 		}
 	}
-	inCost := float64(inputTokens) / 1_000_000 * price.InputPrice
+	if cachedTokens < 0 {
+		cachedTokens = 0
+	}
+	if cachedTokens > inputTokens {
+		cachedTokens = inputTokens
+	}
+	uncachedIn := inputTokens - cachedTokens
+	cachedPrice := price.CachedInputPrice
+	if cachedPrice <= 0 {
+		cachedPrice = price.InputPrice * 0.5
+	}
+	inCost := (float64(uncachedIn)/1_000_000)*price.InputPrice + (float64(cachedTokens)/1_000_000)*cachedPrice
 	outCost := float64(outputTokens) / 1_000_000 * price.OutputPrice
 	return RequestCost{
 		Model:         model,

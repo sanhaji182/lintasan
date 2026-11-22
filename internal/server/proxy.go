@@ -69,6 +69,7 @@ type ProxyHandler struct {
 	mlrMu         sync.RWMutex                // protects mlr config during hot-reload
 	mlr           mlrouter.ModelPair          // ML router model pair config
 	costCalc      *cost.Calculator            // cost calculator for cost-based routing
+	costTracker   *cost.Tracker               // persistent cost & savings tracker
 	telemetry     *proxyTelemetry             // structured telemetry counters
 	qualityMu     sync.RWMutex                // protects qualityScores
 	qualityScores map[string]connQualityScore // quality feedback loop per connection
@@ -217,6 +218,9 @@ func NewProxyHandler(cfg *config.Config, database *db.DB) *ProxyHandler {
 	ph.telemetry = newProxyTelemetry()
 	ph.qualityScores = map[string]connQualityScore{}
 	ph.costCalc = cost.NewCalculator()
+	if database != nil {
+		ph.costTracker = cost.New(database.Conn())
+	}
 	ph.loadQuotaLimits(database)
 	ph.initProviderSDK(database)
 	ph.initQoder()
@@ -617,7 +621,31 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	if exactCacheEnabled && !stream {
 		if respBody, ok := cache.GetExactMatch(p.db.Conn(), model, messages, cacheParams); ok {
 			metrics.CacheHit()
-			p.logRequest(model, "exact-cache", "cache", "", 200, time.Since(start).Milliseconds(), 0, 0, true, "", taskClass, modeLabel)
+			inTok, outTok, _ := extractUsageFromJSON([]byte(respBody))
+			if inTok == 0 {
+				inTok = len(body) / 4
+			}
+			if outTok == 0 {
+				outTok = len(respBody) / 4
+			}
+			if p.costTracker != nil && p.costCalc != nil {
+				sav := p.costCalc.CalculateCacheSavings(model, inTok, outTok)
+				if sav.SavingsUSD > 0 {
+					p.costTracker.RecordSavings(cost.SavingsEntry{
+						Category:       string(cost.SavingsCache),
+						Model:          model,
+						OriginalModel:  model,
+						InputTokens:    inTok,
+						OutputTokens:   outTok,
+						OriginalCost:   sav.OriginalCost,
+						ActualCost:     0,
+						SavingsUSD:     sav.SavingsUSD,
+						SavingsPercent: 100,
+						ConnectionID:   "exact-cache",
+					})
+				}
+			}
+			p.logRequest(model, "exact-cache", "cache", "", 200, time.Since(start).Milliseconds(), inTok, outTok, true, "", taskClass, modeLabel)
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Cache", "HIT")
 			w.Header().Set("X-Lintasan-Cache", "EXACT-HIT")
@@ -630,6 +658,23 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	streamCacheEnabled := globalCacheEnabled && p.getSetting("stream_cache_enabled", "false") == "true"
 	if stream && streamCacheEnabled && !cacheRequestNeedsStrictKey(req) {
 		if chunks, totalTokens, ok := cache.GetStreamMatch(p.db.Conn(), model, messages); ok {
+			if p.costTracker != nil && p.costCalc != nil {
+				sav := p.costCalc.CalculateCacheSavings(model, len(body)/4, totalTokens)
+				if sav.SavingsUSD > 0 {
+					p.costTracker.RecordSavings(cost.SavingsEntry{
+						Category:       string(cost.SavingsCache),
+						Model:          model,
+						OriginalModel:  model,
+						InputTokens:    len(body) / 4,
+						OutputTokens:   totalTokens,
+						OriginalCost:   sav.OriginalCost,
+						ActualCost:     0,
+						SavingsUSD:     sav.SavingsUSD,
+						SavingsPercent: 100,
+						ConnectionID:   "stream-cache",
+					})
+				}
+			}
 			p.logRequest(model, "stream-cache", "cache", "", 200, time.Since(start).Milliseconds(), 0, totalTokens, true, "", taskClass, modeLabel)
 			w.Header().Set("X-Cache", "HIT")
 			w.Header().Set("X-Lintasan-Cache", "STREAM-HIT")
@@ -643,7 +688,31 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	if semanticEnabled {
 		if respBody, score, ok := cache.GetSemanticMatch(p.db.Conn(), model, messages, 0.92, cacheParams); ok {
 			metrics.CacheHit()
-			p.logRequest(model, "semantic-cache", "cache", "", 200, time.Since(start).Milliseconds(), 0, 0, true, fmt.Sprintf("score=%.3f", score), taskClass, modeLabel)
+			inTok, outTok, _ := extractUsageFromJSON([]byte(respBody))
+			if inTok == 0 {
+				inTok = len(body) / 4
+			}
+			if outTok == 0 {
+				outTok = len(respBody) / 4
+			}
+			if p.costTracker != nil && p.costCalc != nil {
+				sav := p.costCalc.CalculateCacheSavings(model, inTok, outTok)
+				if sav.SavingsUSD > 0 {
+					p.costTracker.RecordSavings(cost.SavingsEntry{
+						Category:       string(cost.SavingsCache),
+						Model:          model,
+						OriginalModel:  model,
+						InputTokens:    inTok,
+						OutputTokens:   outTok,
+						OriginalCost:   sav.OriginalCost,
+						ActualCost:     0,
+						SavingsUSD:     sav.SavingsUSD,
+						SavingsPercent: 100,
+						ConnectionID:   "semantic-cache",
+					})
+				}
+			}
+			p.logRequest(model, "semantic-cache", "cache", "", 200, time.Since(start).Milliseconds(), inTok, outTok, true, fmt.Sprintf("score=%.3f", score), taskClass, modeLabel)
 
 			if stream {
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -653,8 +722,8 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 				w.Header().Set("X-Lintasan-Cache", "SEMANTIC-HIT")
 				w.WriteHeader(200)
 
-				w.Write([]byte("data: " + respBody + "\n\n"))
-				w.Write([]byte("data: [DONE]\n\n"))
+				// Emit spec-compliant OpenAI SSE delta frames instead of raw non-stream JSON.
+				w.Write(completionJSONToSSEFrames(model, []byte(respBody)))
 
 				if flusher, ok := w.(http.Flusher); ok {
 					flusher.Flush()
@@ -824,6 +893,14 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 			}
 			b = reasoning.ExtractReasoningContent(b)
 			b = normalizeOpenAIResponseBody(b)
+			if uIn, uOut, _ := extractUsageFromJSON(b); uIn > 0 || uOut > 0 {
+				if tokensIn == 0 && uIn > 0 {
+					tokensIn = uIn
+				}
+				if tokensOut == 0 && uOut > 0 {
+					tokensOut = uOut
+				}
+			}
 			if tokensOut == 0 {
 				tokensOut = len(b) / 4
 			}
@@ -832,6 +909,15 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 			}
 			if hedgeResp.StatusCode == 200 {
 				quota.RecordQuota(p.db.Conn(), hedgeConn.ID, tokensIn+tokensOut)
+				if p.costTracker != nil {
+					p.costTracker.Record(resolvedModel, hedgeConn.ID, tokensIn, tokensOut)
+				}
+				if p.wm != nil {
+					p.wm.Fire("request.success", map[string]interface{}{
+						"model":  resolvedModel,
+						"status": hedgeResp.StatusCode,
+					})
+				}
 			}
 			w.WriteHeader(hedgeResp.StatusCode)
 			w.Write(b)
@@ -1459,6 +1545,19 @@ retryPass:
 						return
 					}
 
+					// Parse real provider usage from SSE chunks before falling back to len/4.
+					if uIn, uOut, uCached := extractUsageFromSSE(streamBuffer); uIn > 0 || uOut > 0 || uCached > 0 {
+						if tokensIn == 0 && uIn > 0 {
+							tokensIn = uIn
+						}
+						if tokensOut == 0 && uOut > 0 {
+							tokensOut = uOut
+						}
+						if qCostStream.CachedTokens == 0 && uCached > 0 {
+							qCostStream.CachedTokens = uCached
+						}
+					}
+
 					// Approximate token counts when the provider reported none.
 					if tokensOut == 0 {
 						tokensOut = len(streamBuffer) / 4
@@ -1469,6 +1568,20 @@ retryPass:
 
 					if resp.StatusCode == 200 {
 						quota.RecordQuota(p.db.Conn(), conn.ID, tokensIn+tokensOut)
+						if p.costTracker != nil {
+							p.costTracker.Record(resolvedModel, conn.ID, tokensIn, tokensOut)
+						}
+						if p.wm != nil {
+							p.wm.Fire("request.success", map[string]interface{}{
+								"model":  resolvedModel,
+								"status": resp.StatusCode,
+							})
+						}
+						if streamCacheEnabled && !cacheRequestNeedsStrictKey(req) {
+							if chunksJSON, nChunks := extractSSEDataChunksJSON(streamBuffer); nChunks > 0 {
+								_ = cache.SaveStreamMatch(p.db.Conn(), model, messages, chunksJSON, tokensOut, 3600)
+							}
+						}
 					}
 
 					p.logRequestCost(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostStream)
@@ -1573,6 +1686,19 @@ retryPass:
 			b = reasoning.ExtractReasoningContent(b)
 			b = normalizeOpenAIResponseBody(b)
 
+			// Parse real upstream usage JSON before falling back to len/4 approximation.
+			if uIn, uOut, uCached := extractUsageFromJSON(b); uIn > 0 || uOut > 0 || uCached > 0 {
+				if tokensIn == 0 && uIn > 0 {
+					tokensIn = uIn
+				}
+				if tokensOut == 0 && uOut > 0 {
+					tokensOut = uOut
+				}
+				if qCostNonStream.CachedTokens == 0 && uCached > 0 {
+					qCostNonStream.CachedTokens = uCached
+				}
+			}
+
 			// Approximate token counts for non-stream
 			if tokensOut == 0 {
 				tokensOut = len(b) / 4
@@ -1590,9 +1716,29 @@ retryPass:
 				continue
 			}
 
-			// Quota recording with actual tokens
+			// Quota & cost recording with actual tokens
 			if resp.StatusCode == 200 {
 				quota.RecordQuota(p.db.Conn(), conn.ID, tokensIn+tokensOut)
+				if p.costTracker != nil {
+					p.costTracker.Record(candidateModel, conn.ID, tokensIn, tokensOut)
+					if compressionStats.WasCompressed && compressionStats.OriginalTokens > compressionStats.CompressedTokens && p.costCalc != nil {
+						sav := p.costCalc.CalculateCompressionSavings(candidateModel, compressionStats.OriginalTokens, compressionStats.CompressedTokens, tokensOut)
+						if sav.SavingsUSD > 0 {
+							p.costTracker.RecordSavings(cost.SavingsEntry{
+								Category:       string(cost.SavingsCompression),
+								Model:          candidateModel,
+								OriginalModel:  candidateModel,
+								InputTokens:    compressionStats.OriginalTokens - compressionStats.CompressedTokens,
+								OutputTokens:   0,
+								OriginalCost:   sav.OriginalCost,
+								ActualCost:     sav.ActualCost,
+								SavingsUSD:     sav.SavingsUSD,
+								SavingsPercent: sav.SavingsPercent,
+								ConnectionID:   conn.ID,
+							})
+						}
+					}
+				}
 			}
 
 			w.WriteHeader(resp.StatusCode)
@@ -2963,6 +3109,8 @@ func (p *ProxyHandler) logRequestCost(model, connID, provider, oauthSessionID st
 	var creditsVal, cachedTokVal any
 	if cost.Reported {
 		creditsVal = cost.Credits
+		cachedTokVal = cost.CachedTokens
+	} else if cost.CachedTokens > 0 {
 		cachedTokVal = cost.CachedTokens
 	}
 	id := uuid.New().String()
