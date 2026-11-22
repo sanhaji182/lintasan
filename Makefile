@@ -48,7 +48,7 @@ build: frontend backend
 ## Compile the SvelteKit dashboard into the embedded dist directory
 frontend:
 	@echo "→ Building frontend (SvelteKit static SPA)…"
-	cd $(FRONTEND) && npm install && npm run build
+	cd $(FRONTEND) && (test -f package-lock.json && npm ci || npm install) && npm run build
 	@echo "→ Syncing build output into $(DIST)…"
 	rm -rf $(DIST)
 	mkdir -p $(DIST)
@@ -76,20 +76,22 @@ deploy:
 	@if [ -f $(PROD_BINARY) ]; then \
 		cp -p $(PROD_BINARY) $(PROD_BINARY).bak-$$(date +%Y%m%d-%H%M%S); \
 		echo "  backup: $$(ls -t $(PROD_BINARY).bak-* | head -1)"; \
+		ls -t $(PROD_BINARY).bak-* | tail -n +6 | xargs -r rm -f; \
 	fi
 	sudo systemctl stop $(SERVICE)
-	sudo cp $(BUILD_OUT) $(PROD_BINARY)
-	sudo chown $$(id -u):$$(id -g) $(PROD_BINARY)
+	sudo cp $(BUILD_OUT) $(PROD_BINARY).tmp
+	sudo chown $$(id -u):$$(id -g) $(PROD_BINARY).tmp
+	sudo mv -f $(PROD_BINARY).tmp $(PROD_BINARY)
 	sudo systemctl start $(SERVICE)
 	@sleep 1
-	@sudo systemctl is-active $(SERVICE)
-	@curl -s localhost:20180/health || true
+	@sudo systemctl is-active --quiet $(SERVICE)
+	@curl -sf http://127.0.0.1:20180/health
 	@echo ""
 	@echo "✓ Deployed. Verify the version above matches $(VERSION)."
 
-## Run tests (skip the untracked experimental provider package)
+## Run the full Go test suite
 test:
-	go test $$(go list ./... | grep -v '/internal/provider')
+	CGO_ENABLED=1 go test ./...
 
 ## Remove build artifacts (keeps the .gitkeep placeholder).
 ## Never deletes $(PROD_BINARY) — removing the file systemd executes would turn

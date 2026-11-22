@@ -11,7 +11,7 @@
 FROM node:22-alpine AS frontend
 WORKDIR /app/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
-RUN npm install
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
 COPY frontend/ ./
 RUN npm run build
 
@@ -29,13 +29,18 @@ RUN CGO_ENABLED=1 go build -ldflags="-s -w" -o /app/bin/lintasan ./cmd/lintasan/
 
 # ---- Stage 3: runtime ----
 FROM alpine:3.20
-RUN apk add --no-cache sqlite-libs ca-certificates
+RUN apk add --no-cache sqlite-libs ca-certificates wget \
+    && addgroup -S lintasan \
+    && adduser -S -G lintasan lintasan
 WORKDIR /app
 COPY --from=builder /app/bin/lintasan /app/lintasan
-RUN mkdir -p /app/data
+RUN mkdir -p /app/data && chmod 700 /app/data && chown -R lintasan:lintasan /app
+USER lintasan
 EXPOSE 20180
 ENV PORT=20180
 ENV LINTASAN_DATA_DIR=/app/data
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD wget -qO- http://127.0.0.1:20180/health >/dev/null 2>&1 || exit 1
 # A master key is required to reach ACTIVE state. Override at runtime:
 #   docker run -e LINTASAN_MASTER_KEY=... -p 20180:20180 lintasan
 ENTRYPOINT ["/app/lintasan"]
