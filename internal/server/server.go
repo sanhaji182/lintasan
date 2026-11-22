@@ -655,13 +655,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ensureTraceHeaders(w, r)
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Lintasan-MITM, X-Lintasan-Thread-Id, X-Lintasan-Agent-Id, X-Agent-Id, X-Lintasan-Session-Id, X-Session-Id, X-Lintasan-Reset-Session")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Lintasan-Thread-Id, X-Lintasan-Agent-Id, X-Lintasan-Continuation-Mode")
+		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, traceparent, X-Lintasan-MITM, X-Lintasan-Thread-Id, X-Lintasan-Agent-Id, X-Agent-Id, X-Lintasan-Session-Id, X-Session-Id, X-Lintasan-Reset-Session")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, traceparent, X-Lintasan-Thread-Id, X-Lintasan-Agent-Id, X-Lintasan-Continuation-Mode")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusNoContent)
 			return
@@ -844,14 +845,16 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			// 3) Dashboard-issued API keys — strictly scoped to proxy data-plane
 			// endpoints (/v1/*, /v1beta/*, /mcp*). They must never reach /api/*
 			// management or /metrics endpoints.
-			if s.validDashboardAPIKey(token) {
+			if keyPolicy, ok := s.lookupDashboardAPIKey(token); ok {
 				if !isProxyDataPlanePath(path) {
 					w.Header().Set("Content-Type", "application/json")
 					w.WriteHeader(http.StatusForbidden)
 					json.NewEncoder(w).Encode(map[string]string{"error": "api key is scoped to proxy endpoints only"})
 					return
 				}
-				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authPrincipalCtxKey{}, authPrincipalAPIKey)))
+				ctx := context.WithValue(r.Context(), authPrincipalCtxKey{}, authPrincipalAPIKey)
+				ctx = withVirtualKeyPolicy(ctx, keyPolicy)
+				next.ServeHTTP(w, r.WithContext(ctx))
 				return
 			}
 		}

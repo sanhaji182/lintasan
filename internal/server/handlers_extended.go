@@ -45,25 +45,44 @@ func writeJSON(w http.ResponseWriter, v any) {
 func writeData(w http.ResponseWriter, v any) { writeJSON(w, map[string]any{"data": v}) }
 
 func (s *Server) validDashboardAPIKey(key string) bool {
+	_, ok := s.lookupDashboardAPIKey(key)
+	return ok
+}
+
+// lookupDashboardAPIKey validates a dashboard-issued API key using constant-time
+// comparison (supporting both key_hash and legacy plaintext key fields), rejects
+// disabled or expired keys, and returns its scoped VirtualKeyPolicy.
+func (s *Server) lookupDashboardAPIKey(key string) (*VirtualKeyPolicy, bool) {
 	if key == "" {
-		return false
+		return nil, false
 	}
 	arr, ok := s.getJSONSetting("api_keys", []any{}).([]any)
 	if !ok {
-		return false
+		return nil, false
 	}
 	keyBytes := []byte(key)
+	keyDigestBytes := []byte(hashAPIKey(key))
+	now := time.Now().UTC()
 	for _, item := range arr {
 		m, _ := item.(map[string]any)
 		if m == nil || m["disabled"] == true {
 			continue
 		}
-		stored, _ := m["key"].(string)
-		if stored != "" && subtle.ConstantTimeCompare([]byte(stored), keyBytes) == 1 {
-			return true
+		matched := false
+		if digest, _ := m["key_hash"].(string); digest != "" && subtle.ConstantTimeCompare([]byte(digest), keyDigestBytes) == 1 {
+			matched = true
+		} else if stored, _ := m["key"].(string); stored != "" && subtle.ConstantTimeCompare([]byte(stored), keyBytes) == 1 {
+			matched = true
+		}
+		if matched {
+			policy := parseVirtualKeyPolicy(m)
+			if policy.IsExpired(now) {
+				return nil, false
+			}
+			return policy, true
 		}
 	}
-	return false
+	return nil, false
 }
 
 func (s *Server) audit(action, actor, resource string, details any) {
@@ -266,8 +285,10 @@ func (s *Server) handleKeysAction(w http.ResponseWriter, r *http.Request) {
 	action, _ := in["action"].(string)
 	arr := s.getJSONSetting("api_keys", []any{}).([]any)
 	if action == "create" {
+		rawKey := "sk-lintasan-" + strings.ReplaceAll(uuid.New().String(), "-", "")
 		in["id"] = uuid.New().String()
-		in["key"] = "sk-lintasan-" + strings.ReplaceAll(uuid.New().String(), "-", "")
+		in["key"] = rawKey
+		in["key_hash"] = hashAPIKey(rawKey)
 		in["created_at"] = time.Now().Format(time.RFC3339)
 		arr = append(arr, in)
 		s.setJSONSetting("api_keys", arr)

@@ -6,6 +6,7 @@
   ];
   import { onMount } from 'svelte';
   import { api } from '$lib/api';
+  import { confirmAction } from '$lib/confirm';
   import Spinner from '$lib/components/Spinner.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import {
@@ -103,6 +104,12 @@
   }
 
   async function deleteModelChain(id: string) {
+    if (!(await confirmAction({
+      title: 'Delete model fallback chain?',
+      detail: 'Requests targeting this model will no longer use this fallback chain.',
+      confirmLabel: 'Delete chain',
+      tone: 'danger'
+    }))) return;
     try {
       await api.delete(`/api/fallback/model-chains/${id}`);
       modelChains = modelChains.filter(c => c.id !== id);
@@ -112,6 +119,12 @@
   }
 
   async function deleteConnectionChain(id: string) {
+    if (!(await confirmAction({
+      title: 'Delete connection fallback chain?',
+      detail: 'Connections in this fallback chain will no longer fail over automatically.',
+      confirmLabel: 'Delete chain',
+      tone: 'danger'
+    }))) return;
     try {
       await api.delete(`/api/fallback/connection-chains/${id}`);
       connectionChains = connectionChains.filter(c => c.id !== id);
@@ -120,6 +133,10 @@
     }
   }
 </script>
+
+<svelte:head>
+  <title>Fallback Chains — Lintasan</title>
+</svelte:head>
 
 <TabNav tabs={__tabs} />
 

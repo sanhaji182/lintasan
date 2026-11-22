@@ -435,6 +435,27 @@ Perbaikan tool round-trip di alias `core` (CommandCode Alpha) dan wiring
 - Detil verifikasi, test yang mengunci kontrak, dan batas yang belum
   terbukti (credential Zen/Go expired) ada di file `.changes` di atas.
 
+## 10d. Catatan hardening & modernisasi 2026-11-22 (Audit Fase 0–2)
+
+Perubahan lengkap dari audit menyeluruh (keamanan P0, reliabilitas SQLite/proxy,
+integritas fitur, virtual API keys, dan perbaikan frontend/ops) dicatat di
+`.changes/2026-11-22-audit-hardening-and-modernization.md`. Invarian baru yang
+WAJIB dijaga:
+
+- **RBAC & API key scoping (`server.go`):** Dashboard API key (`sk-lintasan-*`)
+  hanya boleh mengakses data plane (`/v1/*`, `/v1beta/*`, `/mcp*`), bukan `/api/*`.
+  Non-admin JWT (`role != "admin"`) ditolak `403` pada backup, settings, keys,
+  webhooks, credentials, dan seluruh mutasi konfigurasi.
+- **No host RCE / SSRF:** `X-Lintasan-Reflect-Verify: pytest:...` ditolak `403`.
+  Outbound webhook, `toolFetchURL`, dan favicon proxy wajib melewati
+  `internal/netutil` (`SafeDialContext` / `NewSafeHTTPClient`).
+- **Masked secret guard:** `PUT /api/settings` & `POST/PATCH /api/connections`
+  mengabaikan/menolak placeholder masked (`...`/`***`/`••••`), dan perubahan
+  `base_url` pada koneksi dengan `api_key` tersimpan wajib menyuplai ulang key.
+- **SQLite & lifecycle:** Jangan panggil query DB / HTTP di dalam loop `rows.Next`
+  (`MaxOpenConns(1)` deadlock), gunakan `VACUUM INTO ?` untuk backup WAL, dan
+  pertahankan graceful shutdown + maintenance pruning di `Server.Start()`.
+
 ## 11. Quick Reference
 
 ```bash

@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { onDestroy, onMount } from 'svelte';
   import { page } from '$app/state';
   import { api } from '$lib/api';
   import ModelCombobox from '$lib/components/ModelCombobox.svelte';
@@ -21,6 +21,10 @@
   let userInput = $state('');
   let streaming = $state(false);
   let streamAbort: AbortController | null = null;
+  onDestroy(() => {
+    streamAbort?.abort();
+    streamAbort = null;
+  });
   let activeThreadId = $state<string | null>(null);
 
   // Settings

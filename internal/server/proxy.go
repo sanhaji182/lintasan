@@ -331,8 +331,12 @@ func (p *ProxyHandler) applyRateLimit(w http.ResponseWriter, r *http.Request) bo
 	}
 	apiKey := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 	clientIP := netutil.ClientIP(r)
+	rpmOverride := 0
+	if policy := virtualKeyPolicyFromContext(r); policy != nil && policy.RPMLimit > 0 {
+		rpmOverride = policy.RPMLimit
+	}
 
-	allowed, remaining := p.rl.AllowKey(apiKey, 0)
+	allowed, remaining := p.rl.AllowKey(apiKey, rpmOverride)
 	if !allowed {
 		w.Header().Set("X-RateLimit-Remaining", "0")
 		w.Header().Set("Retry-After", "60")
@@ -507,6 +511,24 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	if model == "" {
 		http.Error(w, `{"error":"model is required"}`, http.StatusBadRequest)
 		return
+	}
+
+	// Enforce per-key virtual API key policy (model allowlist & telemetry header).
+	if policy := virtualKeyPolicyFromContext(r); policy != nil {
+		if policy.ID != "" {
+			w.Header().Set("X-Lintasan-Key-ID", policy.ID)
+		}
+		if !policy.AllowsModel(model) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]any{
+					"message": fmt.Sprintf("model %q is not permitted for this API key", model),
+					"type":    "permission_error",
+				},
+			})
+			return
+		}
 	}
 
 	stream, _ := req["stream"].(bool)
@@ -1961,6 +1983,12 @@ func (p *ProxyHandler) doUpstream(r *http.Request, conn *Connection, body []byte
 	}
 	upReq.Header.Set("Content-Type", "application/json")
 	upReq.Header.Set("Accept-Encoding", "identity") // prevent upstream from gzipping if body isn't actually compressed
+	if reqID := r.Header.Get("X-Request-ID"); reqID != "" {
+		upReq.Header.Set("X-Request-ID", reqID)
+	}
+	if tp := r.Header.Get("traceparent"); tp != "" {
+		upReq.Header.Set("traceparent", tp)
+	}
 	authHeader := conn.AuthHeader
 	if authHeader == "" {
 		authHeader = "Authorization"

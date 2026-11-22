@@ -6,7 +6,7 @@
     { label: 'OAuth Providers', path: '/dashboard/oauth-ide' },
     { label: 'Muse', path: '/dashboard/muse' }
   ];
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { api } from '$lib/api';
   import Spinner from '$lib/components/Spinner.svelte';
   import { showToast } from '$lib/toast';
@@ -110,6 +110,10 @@
   });
   let browserCanvas: HTMLCanvasElement | undefined = $state();
   let browserAbort: AbortController | null = null;
+  onDestroy(() => {
+    browserAbort?.abort();
+    browserAbort = null;
+  });
 
   const configured = $derived(status?.configured === true);
   const reachable = $derived(status?.configured === true && status?.reachable === true && status?.ok === true);

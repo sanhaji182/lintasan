@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { api } from '$lib/api';
   import { confirmAction } from '$lib/confirm';
+  import { showToast } from '$lib/toast';
   import Spinner from '$lib/components/Spinner.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import { Brain, Search, Plus, Trash2, X, Tag, Database } from 'lucide-svelte/icons';
@@ -27,6 +28,7 @@
   let memories = $state<MemoryItem[]>([]);
   let stats = $state<MemoryStats>({ total_memories: 0, available: false, backend: 'none', avg_score: 0 });
   let loading = $state(true);
+  let error = $state('');
   let searchQuery = $state('');
   let searching = $state(false);
   let showForm = $state(false);
@@ -42,17 +44,23 @@
   });
 
   async function loadMemories() {
+    error = '';
     try {
       const res = await api.get<any>(`/v1/memory?limit=${limit}&offset=${offset}`);
       memories = res.memories || [];
       total = res.total || 0;
-    } catch { memories = []; }
+    } catch (e: any) {
+      memories = [];
+      error = e?.message || 'Failed to load memory records';
+    }
   }
 
   async function loadStats() {
     try {
       stats = await api.get<MemoryStats>('/v1/memory/stats');
-    } catch {}
+    } catch (e: any) {
+      if (!error) error = e?.message || 'Failed to load memory stats';
+    }
   }
 
   async function searchMemories() {
@@ -61,24 +69,33 @@
       return;
     }
     searching = true;
+    error = '';
     try {
       const res = await api.get<any>(`/v1/memory/search?q=${encodeURIComponent(searchQuery)}&top_k=20`);
       memories = res.results || [];
       total = res.count || 0;
-    } catch { memories = []; }
+    } catch (e: any) {
+      memories = [];
+      error = e?.message || 'Memory search failed';
+    }
     finally { searching = false; }
   }
 
   async function storeMemory() {
     if (!newText.trim()) return;
     const tags = newTags.split(',').map(t => t.trim()).filter(Boolean);
+    error = '';
     try {
       await api.post('/v1/memory', { text: newText, tags });
       newText = '';
       newTags = '';
       showForm = false;
+      showToast('Memory stored', 'success');
       await Promise.all([loadMemories(), loadStats()]);
-    } catch {}
+    } catch (e: any) {
+      error = e?.message || 'Failed to store memory';
+      showToast(error, 'error');
+    }
   }
 
   async function deleteMemory(key: string) {
@@ -88,11 +105,16 @@
       confirmLabel: 'Delete memory',
       tone: 'danger'
     }))) return;
+    error = '';
     try {
       await api.delete(`/v1/memory/${key}`);
       memories = memories.filter(m => m.key !== key);
+      showToast('Memory deleted', 'success');
       await loadStats();
-    } catch {}
+    } catch (e: any) {
+      error = e?.message || 'Failed to delete memory';
+      showToast(error, 'error');
+    }
   }
 
   function formatDate(dateStr: string): string {
@@ -117,7 +139,16 @@
   }
 </script>
 
+<svelte:head>
+  <title>Memory — Lintasan</title>
+</svelte:head>
+
 <div style="animation: fadeInUp 0.4s ease-out;">
+  {#if error}
+    <div role="alert" style="margin-bottom: 16px; padding: 12px 14px; border-radius: 8px; background: var(--color-error-light); color: var(--color-error); border: 1px solid var(--color-error); font-size: 13px;">
+      {error}
+    </div>
+  {/if}
   <!-- Stats strip -->
   <div class="card mb-5" style="padding: 0; overflow: hidden;">
     <div class="grid grid-cols-3" style="gap: 1px; background: var(--color-border);">
