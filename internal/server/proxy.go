@@ -522,6 +522,13 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	}
 	p.applyTaskBudgetGuardrail(req, taskClass)
 
+	// Rate Limiter — must execute before any reflection / upstream work.
+	if p.rl != nil {
+		if !p.applyRateLimit(w, r) {
+			return
+		}
+	}
+
 	// P7.4 Self-Review Loop — triggered by X-Lintasan-Reflect header
 	// Must be BEFORE any upstream call so the reflect loop owns the full request flow
 	if reflectHeader := r.Header.Get("X-Lintasan-Reflect"); reflectHeader != "" {
@@ -531,13 +538,6 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 		p.handleReflectLoop(r, model, messages, maxTokens, w)
 		return
-	}
-
-	// Rate Limiter
-	if p.rl != nil {
-		if !p.applyRateLimit(w, r) {
-			return
-		}
 	}
 
 	// Global max_tokens floor — only when not in direct-equivalent mode.
@@ -3178,22 +3178,18 @@ func (p *ProxyHandler) handleReflectLoop(r *http.Request, model string, messages
 		verifyRaw = "text"
 	}
 
-	// Parse verify mode: "pytest:/tmp/test_X.py:/tmp/buggy_X.py"
+	// Parse verify mode. Host filesystem pytest execution is permanently
+	// disabled over HTTP because caller-controlled file paths + unsandboxed
+	// subprocess execution constitute arbitrary file write and host RCE.
 	var verifyMode string
 	var testFile, codeModule string
-	if strings.HasPrefix(verifyRaw, "pytest:") {
-		verifyMode = "pytest"
-		parts := strings.Split(verifyRaw, ":")
-		if len(parts) >= 3 {
-			testFile = parts[1]
-			codeModule = parts[2]
-		} else {
-			testFile = "/tmp/reflect_test.py"
-			codeModule = "/tmp/reflect_module.py"
-		}
-	} else {
-		verifyMode = verifyRaw
+	if strings.HasPrefix(verifyRaw, "pytest:") || verifyRaw == "pytest" {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte(`{"error":"host pytest reflection is disabled for security"}`))
+		return
 	}
+	verifyMode = verifyRaw
 
 	// Build initial prompt from the last user message
 	initialPrompt := ""

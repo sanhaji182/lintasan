@@ -18,6 +18,7 @@ type MITMProxy struct {
 	targetPort int
 	db         *db.DB
 	secret     string // per-boot bypass secret injected into forwarded requests
+	client     *http.Client
 	listener   net.Listener
 	server     *http.Server
 }
@@ -30,16 +31,27 @@ func New(listenPort, targetPort int, database *db.DB, secret string) *MITMProxy 
 		targetPort: targetPort,
 		db:         database,
 		secret:     secret,
+		client: &http.Client{
+			Timeout: 300 * time.Second,
+			Transport: &http.Transport{
+				MaxIdleConns:        100,
+				MaxIdleConnsPerHost: 20,
+				IdleConnTimeout:     90 * time.Second,
+				TLSClientConfig:     &tls.Config{InsecureSkipVerify: false},
+			},
+		},
 	}
 }
 
 // Start begins listening and forwarding IDE traffic.
+// Bound strictly to 127.0.0.1 because the bridge injects the per-boot bypass
+// secret and must never be exposed on non-loopback network interfaces.
 func (m *MITMProxy) Start() error {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", m.handleProxy)
 
 	m.server = &http.Server{
-		Addr:         fmt.Sprintf(":%d", m.listenPort),
+		Addr:         fmt.Sprintf("127.0.0.1:%d", m.listenPort),
 		Handler:      mux,
 		ReadTimeout:  30 * time.Second,
 		WriteTimeout: 300 * time.Second,
@@ -48,11 +60,11 @@ func (m *MITMProxy) Start() error {
 
 	ln, err := net.Listen("tcp", m.server.Addr)
 	if err != nil {
-		return fmt.Errorf("mitm listen on :%d: %w", m.listenPort, err)
+		return fmt.Errorf("mitm listen on 127.0.0.1:%d: %w", m.listenPort, err)
 	}
 	m.listener = ln
 
-	fmt.Printf("🔒 MITM bridge listening on :%d → forwarding to Lintasan on :%d\n", m.listenPort, m.targetPort)
+	fmt.Printf("🔒 MITM bridge listening on 127.0.0.1:%d → forwarding to Lintasan on :%d\n", m.listenPort, m.targetPort)
 	return m.server.Serve(ln)
 }
 
@@ -71,10 +83,8 @@ func (m *MITMProxy) GetListenPort() int {
 
 // handleProxy forwards all requests to the target Lintasan instance.
 func (m *MITMProxy) handleProxy(w http.ResponseWriter, r *http.Request) {
-	targetURL := fmt.Sprintf("http://localhost:%d%s", m.targetPort, r.URL.RequestURI())
-	if r.URL.RawQuery != "" {
-		targetURL += "?" + r.URL.RawQuery
-	}
+	// RequestURI already includes the query string when present; do not append RawQuery twice.
+	targetURL := fmt.Sprintf("http://127.0.0.1:%d%s", m.targetPort, r.URL.RequestURI())
 
 	// Create proxy request
 	proxyReq, err := http.NewRequestWithContext(r.Context(), r.Method, targetURL, r.Body)
@@ -101,14 +111,9 @@ func (m *MITMProxy) handleProxy(w http.ResponseWriter, r *http.Request) {
 		proxyReq.Header.Set("X-Forwarded-For", r.RemoteAddr)
 	}
 
-	client := &http.Client{
-		Timeout: 300 * time.Second,
-		Transport: &http.Transport{
-			MaxIdleConns:        100,
-			MaxIdleConnsPerHost: 10,
-			IdleConnTimeout:     90 * time.Second,
-			TLSClientConfig:     &tls.Config{InsecureSkipVerify: false},
-		},
+	client := m.client
+	if client == nil {
+		client = &http.Client{Timeout: 300 * time.Second}
 	}
 
 	resp, err := client.Do(proxyReq)

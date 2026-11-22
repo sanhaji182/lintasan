@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/sanhaji182/lintasan-go/internal/cost"
 	"github.com/sanhaji182/lintasan-go/internal/discover"
 	"github.com/sanhaji182/lintasan-go/internal/errfmt"
+	"github.com/sanhaji182/lintasan-go/internal/netutil"
 	"github.com/sanhaji182/lintasan-go/internal/provider"
 )
 
@@ -308,8 +310,11 @@ func fetchModels(base, path, key, h, prefix string) ([]any, int, []byte, error) 
 	if base == "" {
 		return nil, 0, nil, fmt.Errorf("base_url required")
 	}
-	url := provider.JoinUpstreamPath(base, path)
-	req, _ := http.NewRequest("GET", url, nil)
+	targetURL := provider.JoinUpstreamPath(base, path)
+	req, err := http.NewRequest("GET", targetURL, nil)
+	if err != nil {
+		return nil, 0, nil, fmt.Errorf("invalid upstream URL: %w", err)
+	}
 	if key != "" {
 		if h == "" {
 			h = "Authorization"
@@ -322,7 +327,7 @@ func fetchModels(base, path, key, h, prefix string) ([]any, int, []byte, error) 
 		return nil, 0, nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	if resp.StatusCode >= 400 {
 		return nil, resp.StatusCode, b, fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
@@ -347,8 +352,11 @@ func pingChat(base, key, h, prefix string) (int, []byte, error) {
 		return 0, nil, fmt.Errorf("base_url required")
 	}
 	body := `{"model":"__lintasan_ping__","messages":[{"role":"user","content":"ping"}],"max_tokens":1,"stream":false}`
-	url := provider.JoinUpstreamPath(base, "/v1/chat/completions")
-	req, _ := http.NewRequest("POST", url, strings.NewReader(body))
+	targetURL := provider.JoinUpstreamPath(base, "/v1/chat/completions")
+	req, err := http.NewRequest("POST", targetURL, strings.NewReader(body))
+	if err != nil {
+		return 0, nil, fmt.Errorf("invalid upstream URL: %w", err)
+	}
 	if key != "" {
 		if h == "" {
 			h = "Authorization"
@@ -362,7 +370,7 @@ func pingChat(base, key, h, prefix string) (int, []byte, error) {
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
-	b, _ := io.ReadAll(resp.Body)
+	b, _ := io.ReadAll(io.LimitReader(resp.Body, 4*1024*1024))
 	return resp.StatusCode, b, nil
 }
 
@@ -444,6 +452,7 @@ func (s *Server) handleConnectionTest(w http.ResponseWriter, r *http.Request) {
 	// Connection metadata recovered from DB when only an id is supplied; used
 	// to route format=commandcode (CC Alpha) tests through /alpha/generate.
 	var formatFromDB string
+	baseFromDB := false
 	// If only an id was supplied (list-view Test button), look up the saved
 	// connection from the DB so we can re-test it without re-typing the key.
 	if base == "" {
@@ -452,6 +461,7 @@ func (s *Server) handleConnectionTest(w http.ResponseWriter, r *http.Request) {
 			err := s.db.Conn().QueryRow("SELECT base_url, api_key, COALESCE(oauth_provider,''), COALESCE(models_path,''), COALESCE(format,'') FROM connections WHERE id=?", id).Scan(&dbBase, &dbKey, &dbOAuth, &dbModelsPath, &dbFormat)
 			if err == nil {
 				base = dbBase
+				baseFromDB = true
 				oauthProv = strings.TrimSpace(dbOAuth)
 				if key == "" && oauthProv == "" {
 					key = dbKey
@@ -467,6 +477,14 @@ func (s *Server) handleConnectionTest(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if oauthProv != "" {
+		// Never send a live OAuth token to an arbitrary caller-supplied base_url
+		// (prevents OAuth token exfiltration). Only saved DB connections or
+		// Antigravity (which targets a hardcoded Google URL) may attach live tokens.
+		if !baseFromDB && !strings.EqualFold(oauthProv, "antigravity") {
+			e := errfmt.New("cannot attach live OAuth token to an unsaved custom base_url; test via saved connection id", errfmt.TypeInvalidRequestError, errfmt.CodeBadFormat)
+			errfmt.Write(w, http.StatusBadRequest, e, nil, map[string]any{"success": false, "latency_ms": 0})
+			return
+		}
 		tok, errTok := s.oauthMgr.GetActiveToken(oauthProv)
 		if errTok != nil {
 			e := errfmt.New("no active OAuth session for "+oauthProv+": "+errTok.Error(), errfmt.TypeInvalidRequestError, errfmt.CodeBadFormat)
@@ -1750,35 +1768,54 @@ func (s *Server) handleUserResetPassword(w http.ResponseWriter, r *http.Request)
 
 // handleFaviconProxy fetches favicons from Google server-side and caches them.
 // This avoids browser-level CORS/blocks that prevent direct loading.
-var faviconCache = map[string][]byte{}
+var (
+	faviconCacheMu   sync.RWMutex
+	faviconCache     = map[string][]byte{}
+	faviconHTTPClient = netutil.NewSafeHTTPClient(10 * time.Second)
+)
+
+const faviconCacheMaxEntries = 256
 
 func (s *Server) handleFaviconProxy(w http.ResponseWriter, r *http.Request) {
-	domain := r.URL.Query().Get("domain")
-	if domain == "" {
-		http.Error(w, "domain is required", 400)
+	domain := strings.TrimSpace(r.URL.Query().Get("domain"))
+	if domain == "" || len(domain) > 253 {
+		http.Error(w, "domain is required", http.StatusBadRequest)
 		return
 	}
 	// Cache hit
-	if data, ok := faviconCache[domain]; ok {
+	faviconCacheMu.RLock()
+	data, ok := faviconCache[domain]
+	faviconCacheMu.RUnlock()
+	if ok {
 		w.Header().Set("Content-Type", "image/png")
 		w.Header().Set("Cache-Control", "public, max-age=86400")
 		w.Write(data)
 		return
 	}
-	// Fetch from Google
-	url := "https://www.google.com/s2/favicons?domain=" + domain + "&sz=32"
-	resp, err := http.Get(url)
+	// Fetch from Google with bounded timeout and body size
+	targetURL := "https://www.google.com/s2/favicons?domain=" + url.QueryEscape(domain) + "&sz=32"
+	req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, targetURL, nil)
 	if err != nil {
-		http.Error(w, "favicon fetch failed", 502)
+		http.Error(w, "invalid domain", http.StatusBadRequest)
+		return
+	}
+	resp, err := faviconHTTPClient.Do(req)
+	if err != nil {
+		http.Error(w, "favicon fetch failed", http.StatusBadGateway)
 		return
 	}
 	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil || len(data) == 0 || resp.StatusCode != 200 {
-		http.Error(w, "favicon unavailable", 404)
+	data, err = io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+	if err != nil || len(data) == 0 || resp.StatusCode != http.StatusOK {
+		http.Error(w, "favicon unavailable", http.StatusNotFound)
 		return
 	}
+	faviconCacheMu.Lock()
+	if len(faviconCache) >= faviconCacheMaxEntries {
+		faviconCache = make(map[string][]byte, faviconCacheMaxEntries)
+	}
 	faviconCache[domain] = data
+	faviconCacheMu.Unlock()
 	w.Header().Set("Content-Type", "image/png")
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	w.Write(data)

@@ -6,12 +6,12 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"regexp"
 	"strings"
 	"time"
 
 	"github.com/sanhaji182/lintasan-go/internal/conversation"
+	"github.com/sanhaji182/lintasan-go/internal/netutil"
 )
 
 // Tool use for chat.
@@ -355,12 +355,9 @@ func (s *Server) toolFetchURL(ctx context.Context, raw string) (string, error) {
 	if raw == "" {
 		return "", fmt.Errorf("url is required")
 	}
-	u, err := url.Parse(raw)
+	u, err := netutil.ValidatePublicHTTPURL(raw)
 	if err != nil {
-		return "", fmt.Errorf("invalid url: %w", err)
-	}
-	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", fmt.Errorf("only http and https URLs are supported")
+		return "", fmt.Errorf("refusing to fetch URL: %w", err)
 	}
 	if isPrivateHost(u.Hostname()) {
 		return "", fmt.Errorf("refusing to fetch private or loopback address %q", u.Hostname())
@@ -376,20 +373,7 @@ func (s *Server) toolFetchURL(ctx context.Context, raw string) (string, error) {
 	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; LintasanChat/1.0)")
 	req.Header.Set("Accept", "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8")
 
-	client := &http.Client{
-		Timeout: 20 * time.Second,
-		// Follow a bounded number of redirects; an open redirect loop would
-		// otherwise hang the turn.
-		CheckRedirect: func(r *http.Request, via []*http.Request) error {
-			if len(via) >= 5 {
-				return fmt.Errorf("too many redirects")
-			}
-			if isPrivateHost(r.URL.Hostname()) {
-				return fmt.Errorf("redirect to private address blocked")
-			}
-			return nil
-		},
-	}
+	client := netutil.NewSafeHTTPClient(20 * time.Second)
 	resp, err := client.Do(req)
 	if err != nil {
 		return "", fmt.Errorf("fetch failed: %w", err)

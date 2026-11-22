@@ -3,6 +3,7 @@ package auth
 import (
 	"encoding/json"
 	"net/http"
+	"strings"
 )
 
 // AuthHandler holds HTTP handlers for authentication endpoints.
@@ -46,13 +47,15 @@ func (h *AuthHandler) HandleLogin() http.HandlerFunc {
 			return
 		}
 
-		// Set cookie for dashboard SPA
+		// Set cookie for dashboard SPA. HttpOnly prevents XSS from stealing the
+		// session cookie; Secure is enabled automatically behind HTTPS/TLS.
+		isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 		http.SetCookie(w, &http.Cookie{
 			Name:     "lintasan_token",
 			Value:    token,
 			Path:     "/",
-			HttpOnly: false, // SvelteKit needs to read it for client-side redirect
-			Secure:   false, // localhost dev
+			HttpOnly: true,
+			Secure:   isSecure,
 			SameSite: http.SameSiteLaxMode,
 			MaxAge:   86400, // 24 hours
 		})
@@ -89,10 +92,14 @@ func (h *AuthHandler) HandleMe() http.HandlerFunc {
 // HandleLogout handles POST /api/auth/logout.
 func (h *AuthHandler) HandleLogout() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		isSecure := r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 		http.SetCookie(w, &http.Cookie{
 			Name:     "lintasan_token",
 			Value:    "",
 			Path:     "/",
+			HttpOnly: true,
+			Secure:   isSecure,
+			SameSite: http.SameSiteLaxMode,
 			MaxAge:   -1,
 		})
 		writeJSON(w, http.StatusOK, map[string]string{"message": "logged out"})
@@ -150,8 +157,16 @@ func (h *AuthHandler) HandleCreateUser() http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "username and password required"})
 			return
 		}
+		if len(req.Password) < 8 {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "password must be at least 8 characters"})
+			return
+		}
 		if req.Role == "" {
 			req.Role = "user"
+		}
+		if req.Role != "admin" && req.Role != "user" {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "role must be admin or user"})
+			return
 		}
 
 		user, err := h.mgr.CreateUser(req.Username, req.Password, req.Role)

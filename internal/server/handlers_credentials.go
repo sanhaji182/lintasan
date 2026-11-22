@@ -55,11 +55,23 @@ func (s *Server) credStore() *expprovider.DashboardCredentialStore {
 	return expprovider.NewDashboardCredentialStore(s.db.Conn(), masterKey)
 }
 
-// requireCredentialManager rejects authenticated dashboard users that are not
-// admins. A nil user is still authenticated by the global middleware via a
-// master key or dashboard API key, preserving automation compatibility.
+// requireCredentialManager rejects authenticated callers that are neither an
+// admin dashboard user nor authenticated with the operator master key.
+// Dashboard proxy API keys are never allowed to manage credentials.
 func requireCredentialManager(w http.ResponseWriter, r *http.Request) bool {
-	if user := auth.GetUser(r); user != nil && user.Role != "admin" {
+	if isMasterKeyRequest(r) {
+		return true
+	}
+	if user := auth.GetUser(r); user != nil {
+		if user.Role == "admin" {
+			return true
+		}
+		writeJSONStatus(w, http.StatusForbidden, map[string]any{"error": "admin access required"})
+		return false
+	}
+	// Preserve direct unit-test invocations that bypass authMiddleware without
+	// setting an auth principal; reject proxy API keys explicitly.
+	if isProxyAPIKeyRequest(r) {
 		writeJSONStatus(w, http.StatusForbidden, map[string]any{"error": "admin access required"})
 		return false
 	}

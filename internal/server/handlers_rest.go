@@ -1,11 +1,9 @@
 package server
 
 import (
-	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -187,32 +185,17 @@ func (s *Server) handleWebhookTestByID(w http.ResponseWriter, r *http.Request) {
 		writeJSONStatus(w, http.StatusNotFound, map[string]any{"error": "webhook not found"})
 		return
 	}
-	if url, _ := target["url"].(string); url != "" {
-		s.deliverWebhookTo(id, url, "test", map[string]any{"message": "Lintasan test webhook", "time": time.Now()})
+	if targetURL, _ := target["url"].(string); targetURL != "" {
+		secret, _ := target["secret"].(string)
+		s.deliverWebhookWithSecret(id, targetURL, secret, "test", map[string]any{"message": "Lintasan test webhook", "time": time.Now()})
 	}
 	writeJSON(w, map[string]any{"id": id, "status": "test_sent"})
 }
 
 // deliverWebhookTo fires a single webhook (used by the per-webhook test button),
-// mirroring deliverWebhooks but targeting one endpoint instead of all.
+// delegating to deliverWebhookWithSecret so SSRF checks and HMAC signing apply uniformly.
 func (s *Server) deliverWebhookTo(id, url, event string, payload map[string]any) {
-	body, _ := json.Marshal(map[string]any{"event": event, "payload": payload, "timestamp": time.Now().Format(time.RFC3339)})
-	go func() {
-		req, _ := http.NewRequest("POST", url, bytes.NewReader(body))
-		req.Header.Set("Content-Type", "application/json")
-		resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-		status := 0
-		text := ""
-		if err != nil {
-			text = err.Error()
-		} else {
-			status = resp.StatusCode
-			rb, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-			text = string(rb)
-			resp.Body.Close()
-		}
-		s.db.Conn().Exec("INSERT INTO webhook_deliveries(id, webhook_id, event, status, response, created_at) VALUES(?,?,?,?,?,datetime('now', 'localtime'))", uuid.New().String(), id, event, status, text)
-	}()
+	s.deliverWebhookWithSecret(id, url, "", event, payload)
 }
 
 // ---------------------------------------------------------------- Plugins

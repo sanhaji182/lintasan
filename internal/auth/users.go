@@ -33,6 +33,9 @@ func NewUserManager(db *sql.DB, secret string) *UserManager {
 
 // CreateUser creates a new user with hashed password.
 func (m *UserManager) CreateUser(username, password, role string) (*User, error) {
+	if role != "admin" && role != "user" {
+		return nil, fmt.Errorf("invalid role: must be admin or user")
+	}
 	// Check uniqueness
 	var count int
 	if err := m.db.QueryRow("SELECT COUNT(*) FROM users WHERE username = ?", username).Scan(&count); err != nil {
@@ -68,10 +71,17 @@ func (m *UserManager) CreateUser(username, password, role string) (*User, error)
 	}, nil
 }
 
+// dummyPasswordHash is a valid 200k-round SHA-512 hash used to equalize
+// authentication latency when a username does not exist, mitigating username
+// enumeration timing oracles.
+const dummyPasswordHash = "$sha512$200000$0000000000000000000000000000000000000000000000000000000000000000$00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+
 // Authenticate verifies username + password and returns a JWT token.
 func (m *UserManager) Authenticate(username, password string) (string, *User, error) {
 	user, err := m.GetByUsername(username)
 	if err != nil {
+		// Perform dummy verification work to prevent username-existence timing oracle.
+		_ = VerifyPassword(password, dummyPasswordHash)
 		return "", nil, fmt.Errorf("invalid credentials")
 	}
 

@@ -1,7 +1,9 @@
 package auth
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"fmt"
 	"strings"
 	"time"
@@ -35,8 +37,12 @@ func NewOAuthManager(database *db.DB) *OAuthManager {
 
 // CreateSession creates a new pending OAuth session.
 func (m *OAuthManager) CreateSession(provider string) (*OAuthSession, error) {
+	randBytes := make([]byte, 16)
+	if _, err := rand.Read(randBytes); err != nil {
+		return nil, fmt.Errorf("generate oauth state: %w", err)
+	}
 	session := &OAuthSession{
-		ID:        fmt.Sprintf("oauth_%s_%d", provider, time.Now().UnixNano()),
+		ID:        fmt.Sprintf("oauth_%s_%s", provider, hex.EncodeToString(randBytes)),
 		Provider:  provider,
 		Status:    "pending",
 		ExpiresAt: time.Now().Add(10 * time.Minute),

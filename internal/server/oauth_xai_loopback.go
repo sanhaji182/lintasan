@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -150,7 +151,7 @@ func writeXaiCallbackHTML(w http.ResponseWriter, ok bool, msg string) {
 	_, _ = io.WriteString(w, fmt.Sprintf(`<!DOCTYPE html><html><head><meta charset="utf-8"><title>%s</title></head>
 <body style="font-family:system-ui;background:#0d1117;color:#c9d1d9;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0">
 <div style="max-width:420px;padding:2rem;background:#161b22;border:1px solid #30363d;border-radius:12px;text-align:center">
-<h2 style="color:%s">%s</h2><p>%s</p></div></body></html>`, title, color, title, msg))
+<h2 style="color:%s">%s</h2><p>%s</p></div></body></html>`, title, color, title, html.EscapeString(msg)))
 }
 
 // parseXaiCallbackInput accepts any of:

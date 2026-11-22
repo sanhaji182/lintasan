@@ -302,9 +302,9 @@ func (s *Server) handleGetConnections(w http.ResponseWriter, r *http.Request) {
 			c.CredentialLabel = "Organization API Key"
 			c.SupportsStreaming, c.LongRunning, c.ProjectScoped = false, true, true
 		}
-		// Mask API key
-		if len(c.APIKey) > 8 {
-			c.APIKey = c.APIKey[:4] + "..." + c.APIKey[len(c.APIKey)-4:]
+		// Mask API key (always redact even short keys <= 8 chars).
+		if c.APIKey != "" {
+			c.APIKey = maskSecretValue(c.APIKey)
 		}
 		conns = append(conns, c)
 	}
@@ -386,11 +386,22 @@ func (s *Server) handleCreateConnection(w http.ResponseWriter, r *http.Request) 
 
 	// Re-connecting a provider from Discover must update the existing row, not
 	// append a duplicate whose models_count is zero.
-	var existingID, existingKey string
+	var existingID, existingKey, existingBaseURL string
 	err := s.db.Conn().QueryRow(
-		`SELECT id, api_key FROM connections WHERE LOWER(name) = LOWER(?) LIMIT 1`, input.Name,
-	).Scan(&existingID, &existingKey)
+		`SELECT id, api_key, base_url FROM connections WHERE LOWER(name) = LOWER(?) LIMIT 1`, input.Name,
+	).Scan(&existingID, &existingKey, &existingBaseURL)
 	if err == nil {
+		// Reject masked placeholder API keys so copy-pasted masked values never overwrite real secrets.
+		if isMaskedSecretValue(input.APIKey) {
+			http.Error(w, `{"error":"cannot save masked api_key placeholder; supply a real key or leave blank to keep existing"}`, http.StatusBadRequest)
+			return
+		}
+		// Prevent credential exfiltration: changing base_url while reusing a stored api_key
+		// would redirect the existing secret to a new host.
+		if input.APIKey == "" && existingKey != "" && strings.TrimRight(strings.TrimSpace(input.BaseURL), "/") != strings.TrimRight(strings.TrimSpace(existingBaseURL), "/") {
+			http.Error(w, `{"error":"api_key must be re-supplied when changing base_url"}`, http.StatusBadRequest)
+			return
+		}
 		if input.APIKey == "" {
 			input.APIKey = existingKey
 		}
@@ -613,15 +624,29 @@ func (s *Server) handlePatchConnection(w http.ResponseWriter, r *http.Request) {
 		updates = append(updates, "name = ?")
 		args = append(args, name)
 	}
-	if baseURL, ok := raw["base_url"].(string); ok {
-		updates = append(updates, "base_url = ?")
-		args = append(args, baseURL)
+	newBaseURL, hasBaseURL := raw["base_url"].(string)
+	newAPIKey, hasAPIKey := raw["api_key"].(string)
+	if hasAPIKey && isMaskedSecretValue(newAPIKey) {
+		hasAPIKey = false
 	}
-	if apiKey, ok := raw["api_key"].(string); ok {
-		if !(strings.Contains(apiKey, "...") && len(apiKey) < 20) {
-			updates = append(updates, "api_key = ?")
-			args = append(args, apiKey)
+	if hasBaseURL {
+		// Prevent credential exfiltration via PATCH base_url hijack: if the
+		// connection has a stored api_key and base_url is changing, require a
+		// fresh api_key in the same request.
+		var curBase, curKey string
+		if err := s.db.Conn().QueryRow("SELECT base_url, api_key FROM connections WHERE id = ?", id).Scan(&curBase, &curKey); err == nil {
+			if curKey != "" && (!hasAPIKey || strings.TrimSpace(newAPIKey) == "") &&
+				strings.TrimRight(strings.TrimSpace(newBaseURL), "/") != strings.TrimRight(strings.TrimSpace(curBase), "/") {
+				http.Error(w, `{"error":{"message":"api_key must be re-supplied when changing base_url"}}`, http.StatusBadRequest)
+				return
+			}
 		}
+		updates = append(updates, "base_url = ?")
+		args = append(args, newBaseURL)
+	}
+	if hasAPIKey {
+		updates = append(updates, "api_key = ?")
+		args = append(args, newAPIKey)
 	}
 	if oauthProv, ok := raw["oauth_provider"].(string); ok {
 		updates = append(updates, "oauth_provider = ?")
@@ -1135,6 +1160,20 @@ func maskSecretValue(v string) string {
 	return v[:4] + "..." + v[len(v)-4:]
 }
 
+// isMaskedSecretValue reports whether v looks like a masked placeholder
+// returned by maskSecretValue (e.g. "abcd...wxyz", "***", "••••") so accidental
+// re-submission from dashboard forms never clobbers real secrets in SQLite.
+func isMaskedSecretValue(v string) bool {
+	s := strings.TrimSpace(v)
+	if s == "" {
+		return false
+	}
+	if s == "***" || strings.HasPrefix(s, "••••") || strings.Contains(s, "...") && len(s) <= 28 {
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	var raw map[string]json.RawMessage
 	if err := json.NewDecoder(r.Body).Decode(&raw); err != nil {
@@ -1162,6 +1201,11 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 					v = string(rawV)
 				}
 			}
+		}
+		// Never allow a masked placeholder returned by GET /api/settings to
+		// overwrite a stored sensitive secret (master_key, jwt_secret, etc.).
+		if isSensitiveSettingKey(k) && isMaskedSecretValue(v) {
+			continue
 		}
 		if err := s.db.SetSetting(k, v); err != nil {
 			http.Error(w, fmt.Sprintf(`{"error":"failed to set %s"}`, k), http.StatusInternalServerError)

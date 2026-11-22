@@ -3,7 +3,11 @@ package server
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/hmac"
+	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,6 +19,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/sanhaji182/lintasan-go/internal/netutil"
 )
 
 func (s *Server) getJSONSetting(key string, fallback any) any {
@@ -39,16 +44,21 @@ func writeJSON(w http.ResponseWriter, v any) {
 func writeData(w http.ResponseWriter, v any) { writeJSON(w, map[string]any{"data": v}) }
 
 func (s *Server) validDashboardAPIKey(key string) bool {
+	if key == "" {
+		return false
+	}
 	arr, ok := s.getJSONSetting("api_keys", []any{}).([]any)
 	if !ok {
 		return false
 	}
+	keyBytes := []byte(key)
 	for _, item := range arr {
 		m, _ := item.(map[string]any)
-		if m == nil {
+		if m == nil || m["disabled"] == true {
 			continue
 		}
-		if m["key"] == key && m["disabled"] != true {
+		stored, _ := m["key"].(string)
+		if stored != "" && subtle.ConstantTimeCompare([]byte(stored), keyBytes) == 1 {
 			return true
 		}
 	}
@@ -590,11 +600,39 @@ func (s *Server) handleUsersAction(w http.ResponseWriter, r *http.Request) {
 	}
 }
 func (s *Server) handleWebhooks(w http.ResponseWriter, r *http.Request) {
-	writeData(w, s.getJSONSetting("webhooks", map[string]any{"webhooks": []any{}, "history": []any{}}))
+	raw, _ := s.getJSONSetting("webhooks", map[string]any{"webhooks": []any{}, "history": []any{}}).(map[string]any)
+	// Mask webhook signing secrets in GET responses so they are never leaked in cleartext.
+	out := make(map[string]any, len(raw))
+	for k, v := range raw {
+		out[k] = v
+	}
+	if list, ok := raw["webhooks"].([]any); ok {
+		maskedList := make([]any, 0, len(list))
+		for _, item := range list {
+			m, ok := item.(map[string]any)
+			if !ok {
+				maskedList = append(maskedList, item)
+				continue
+			}
+			cp := make(map[string]any, len(m))
+			for mk, mv := range m {
+				cp[mk] = mv
+			}
+			if sec, _ := cp["secret"].(string); sec != "" {
+				cp["secret"] = maskSecretValue(sec)
+			}
+			maskedList = append(maskedList, cp)
+		}
+		out["webhooks"] = maskedList
+	}
+	writeData(w, out)
 }
 func (s *Server) handleWebhooksAction(w http.ResponseWriter, r *http.Request) {
 	var in map[string]any
-	json.NewDecoder(r.Body).Decode(&in)
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
 	data := s.getJSONSetting("webhooks", map[string]any{"webhooks": []any{}, "history": []any{}}).(map[string]any)
 	arr := data["webhooks"].([]any)
 	if in["action"] == "test" {
@@ -606,17 +644,25 @@ func (s *Server) handleWebhooksAction(w http.ResponseWriter, r *http.Request) {
 	// sends {url, events, secret} with no explicit action/name, so we treat the
 	// presence of a url (or action=create / name) as a create intent.
 	if in["action"] == "create" || in["name"] != nil || in["url"] != nil {
+		if targetURL, _ := in["url"].(string); targetURL != "" {
+			if _, err := netutil.ValidatePublicHTTPURL(targetURL); err != nil {
+				writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": "invalid webhook url: " + err.Error()})
+				return
+			}
+		}
 		in["id"] = uuid.New().String()
 		in["active"] = true
 		arr = append(arr, in)
 		data["webhooks"] = arr
 		s.setJSONSetting("webhooks", data)
-		s.audit("webhook.create", "dashboard", fmt.Sprint(in["id"]), in)
+		s.audit("webhook.create", "dashboard", fmt.Sprint(in["id"]), map[string]any{"url": in["url"]})
 		writeData(w, in)
 		return
 	}
 	writeJSON(w, map[string]any{"status": "ok"})
 }
+
+var webhookSafeHTTPClient = netutil.NewSafeHTTPClient(10 * time.Second)
 
 func (s *Server) deliverWebhooks(event string, payload map[string]any) {
 	data, _ := s.getJSONSetting("webhooks", map[string]any{"webhooks": []any{}}).(map[string]any)
@@ -626,29 +672,50 @@ func (s *Server) deliverWebhooks(event string, payload map[string]any) {
 		if wh == nil || wh["active"] == false {
 			continue
 		}
-		url, _ := wh["url"].(string)
-		if url == "" {
+		targetURL, _ := wh["url"].(string)
+		if targetURL == "" {
 			continue
 		}
 		id := fmt.Sprint(wh["id"])
-		body, _ := json.Marshal(map[string]any{"event": event, "payload": payload, "timestamp": time.Now().Format(time.RFC3339)})
-		go func(webhookID, target string, b []byte) {
-			req, _ := http.NewRequest("POST", target, bytes.NewReader(b))
-			req.Header.Set("Content-Type", "application/json")
-			resp, err := (&http.Client{Timeout: 10 * time.Second}).Do(req)
-			status := 0
-			text := ""
-			if err != nil {
-				text = err.Error()
-			} else {
-				status = resp.StatusCode
-				rb, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-				text = string(rb)
-				resp.Body.Close()
-			}
-			s.db.Conn().Exec("INSERT INTO webhook_deliveries(id, webhook_id, event, status, response, created_at) VALUES(?,?,?,?,?,datetime('now', 'localtime'))", uuid.New().String(), webhookID, event, status, text)
-		}(id, url, body)
+		secret, _ := wh["secret"].(string)
+		s.deliverWebhookWithSecret(id, targetURL, secret, event, payload)
 	}
+}
+
+func (s *Server) deliverWebhookWithSecret(id, targetURL, secret, event string, payload map[string]any) {
+	body, _ := json.Marshal(map[string]any{"event": event, "payload": payload, "timestamp": time.Now().Format(time.RFC3339)})
+	go func(webhookID, target, sec string, b []byte) {
+		status := 0
+		text := ""
+		if _, err := netutil.ValidatePublicHTTPURL(target); err != nil {
+			text = "blocked webhook URL: " + err.Error()
+			s.db.Conn().Exec("INSERT INTO webhook_deliveries(id, webhook_id, event, status, response, created_at) VALUES(?,?,?,?,?,datetime('now', 'localtime'))", uuid.New().String(), webhookID, event, status, text)
+			return
+		}
+		req, err := http.NewRequest("POST", target, bytes.NewReader(b))
+		if err != nil {
+			text = "invalid webhook request: " + err.Error()
+			s.db.Conn().Exec("INSERT INTO webhook_deliveries(id, webhook_id, event, status, response, created_at) VALUES(?,?,?,?,?,datetime('now', 'localtime'))", uuid.New().String(), webhookID, event, status, text)
+			return
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Webhook-Event", event)
+		if sec != "" {
+			mac := hmac.New(sha256.New, []byte(sec))
+			mac.Write(b)
+			req.Header.Set("X-Webhook-Signature", "sha256="+hex.EncodeToString(mac.Sum(nil)))
+		}
+		resp, err := webhookSafeHTTPClient.Do(req)
+		if err != nil {
+			text = err.Error()
+		} else {
+			status = resp.StatusCode
+			rb, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+			text = string(rb)
+			resp.Body.Close()
+		}
+		s.db.Conn().Exec("INSERT INTO webhook_deliveries(id, webhook_id, event, status, response, created_at) VALUES(?,?,?,?,?,datetime('now', 'localtime'))", uuid.New().String(), webhookID, event, status, text)
+	}(id, targetURL, secret, body)
 }
 
 func zipBytes(files map[string][]byte) []byte {

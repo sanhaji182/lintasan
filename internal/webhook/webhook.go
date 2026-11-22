@@ -154,13 +154,17 @@ func (m *Manager) deliverToMatching(event string, payload map[string]interface{}
 
 // deliverOne sends a single webhook delivery with retry
 func (m *Manager) deliverOne(wh Webhook, event string, payload map[string]interface{}, attempt int) {
+	deliveryID := fmt.Sprintf("del_%d", time.Now().UnixNano())
+	m.deliverOneWithID(deliveryID, wh, event, payload, attempt)
+}
+
+func (m *Manager) deliverOneWithID(deliveryID string, wh Webhook, event string, payload map[string]interface{}, attempt int) {
 	body, _ := json.Marshal(map[string]interface{}{
 		"event":   event,
 		"payload": payload,
 		"time":    time.Now().UTC().Format(time.RFC3339),
 	})
 
-	deliveryID := fmt.Sprintf("del_%d_%d", time.Now().UnixNano(), attempt)
 	ensureWebhookDeliveriesTable(m.db)
 
 	// Record delivery attempt as pending
@@ -193,7 +197,7 @@ func (m *Manager) deliverOne(wh Webhook, event string, payload map[string]interf
 			backoff := m.retryDelay * time.Duration(math.Pow(2, float64(attempt)))
 			log.Printf("[Webhook] Delivery attempt %d failed for %s: %v, retrying in %v", attempt+1, wh.Endpoint, err, backoff)
 			time.Sleep(backoff)
-			m.deliverOne(wh, event, payload, attempt+1)
+			m.deliverOneWithID(deliveryID, wh, event, payload, attempt+1)
 			return
 		}
 		m.updateDeliveryStatus(deliveryID, "failed", err.Error())
@@ -218,7 +222,7 @@ func (m *Manager) deliverOne(wh Webhook, event string, payload map[string]interf
 			backoff := m.retryDelay * time.Duration(math.Pow(2, float64(attempt)))
 			log.Printf("[Webhook] Delivery attempt %d returned %d for %s, retrying in %v", attempt+1, resp.StatusCode, wh.Endpoint, backoff)
 			time.Sleep(backoff)
-			m.deliverOne(wh, event, payload, attempt+1)
+			m.deliverOneWithID(deliveryID, wh, event, payload, attempt+1)
 			return
 		}
 		m.updateDeliveryStatus(deliveryID, "failed", respStr)
@@ -242,7 +246,7 @@ func (m *Manager) retryDelivery(d *Delivery) {
 		return
 	}
 
-	m.deliverOne(wh, d.Event, payload, d.Attempts)
+	m.deliverOneWithID(d.ID, wh, d.Event, payload, d.Attempts)
 }
 
 func (m *Manager) updateDeliveryStatus(deliveryID, status, response string) {

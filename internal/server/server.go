@@ -3,9 +3,9 @@ package server
 import (
 	"context"
 	"crypto/rand"
-	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -25,7 +25,9 @@ import (
 	"github.com/sanhaji182/lintasan-go/internal/metrics"
 	"github.com/sanhaji182/lintasan-go/internal/mitm"
 	"github.com/sanhaji182/lintasan-go/internal/models"
+	"github.com/sanhaji182/lintasan-go/internal/netutil"
 	"github.com/sanhaji182/lintasan-go/internal/plugin"
+	"github.com/sanhaji182/lintasan-go/internal/ratelimit"
 	"github.com/sanhaji182/lintasan-go/internal/rtk"
 	"github.com/sanhaji182/lintasan-go/internal/version"
 	"github.com/sanhaji182/lintasan-go/internal/websearch"
@@ -84,6 +86,93 @@ type Server struct {
 	museCDPURL          string
 	museBrowserMu       sync.Mutex
 	museBrowserSessions map[string]*museBrowserSession
+
+	// loginLimiter throttles POST /api/auth/login attempts per client IP.
+	loginLimiter *ratelimit.Limiter
+}
+
+type authPrincipalCtxKey struct{}
+
+const (
+	authPrincipalMasterKey = "master_key"
+	authPrincipalAPIKey    = "api_key"
+)
+
+func isMasterKeyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	v, _ := r.Context().Value(authPrincipalCtxKey{}).(string)
+	return v == authPrincipalMasterKey
+}
+
+func isProxyAPIKeyRequest(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	v, _ := r.Context().Value(authPrincipalCtxKey{}).(string)
+	return v == authPrincipalAPIKey
+}
+
+// isProxyDataPlanePath reports whether path is part of the LLM proxy / MCP
+// data plane that dashboard-issued API keys are permitted to call.
+func isProxyDataPlanePath(path string) bool {
+	return strings.HasPrefix(path, "/v1/") ||
+		strings.HasPrefix(path, "/v1beta/") ||
+		path == "/mcp" ||
+		path == "/mcp/sse"
+}
+
+// isAdminOnlyRoute reports whether an authenticated non-admin dashboard user
+// (role != "admin") must be denied access to this route.
+func isAdminOnlyRoute(method, path string) bool {
+	// Backups expose raw SQLite snapshots containing all secrets and credentials.
+	if strings.HasPrefix(path, "/api/backup") {
+		return true
+	}
+	// System reset, users, experimental credentials, OAuth IDE, Muse sidecar,
+	// migrations, API keys, webhooks, plugins, and settings management are admin-only.
+	adminPrefixes := []string{
+		"/api/system",
+		"/api/auth/users",
+		"/api/users",
+		"/api/experimental/credentials",
+		"/api/webhooks",
+		"/api/keys",
+		"/api/settings",
+		"/api/dashboard/settings",
+		"/api/migrate",
+		"/api/muse",
+		"/api/oauth",
+	}
+	for _, p := range adminPrefixes {
+		if path == p || strings.HasPrefix(path, p+"/") {
+			return true
+		}
+	}
+	// Any state-changing mutation on gateway configuration requires admin.
+	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
+		mutatingAdminPrefixes := []string{
+			"/api/connections",
+			"/api/combos",
+			"/api/fallback",
+			"/api/aliases",
+			"/api/load-balancer",
+			"/api/smart-routing",
+			"/api/plugins",
+			"/api/presets",
+			"/api/preset-categories",
+			"/api/teams",
+			"/api/experimental",
+			"/api/routing",
+		}
+		for _, p := range mutatingAdminPrefixes {
+			if path == p || strings.HasPrefix(path, p+"/") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func New(cfg *config.Config, database *db.DB) *Server {
@@ -93,6 +182,7 @@ func New(cfg *config.Config, database *db.DB) *Server {
 		mux:            http.NewServeMux(),
 		metrics:        metrics.NewRegistry(),
 		accessLogStore: logging.NewLogStore(),
+		loginLimiter:   ratelimit.New(15, 15), // 15 login attempts/min per IP
 	}
 	// Register pull-based metric collectors. These run on every /metrics scrape
 	// and emit only numeric counters/gauges + bounded labels — no secrets.
@@ -149,7 +239,11 @@ func New(cfg *config.Config, database *db.DB) *Server {
 		var err error
 		jwtSecret, err = database.GetSetting("jwt_secret")
 		if err != nil || jwtSecret == "" {
-			jwtSecret = fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("lintasan-%d", time.Now().UnixNano()))))
+			rawSecret := make([]byte, 32)
+			if _, rerr := rand.Read(rawSecret); rerr != nil {
+				panic(fmt.Sprintf("crypto/rand failed generating jwt_secret: %v", rerr))
+			}
+			jwtSecret = hex.EncodeToString(rawSecret)
 			if setErr := database.SetSetting("jwt_secret", jwtSecret); setErr != nil {
 				fmt.Fprintf(os.Stderr, "Warning: failed to persist auto-generated JWT secret: %v\n", setErr)
 			}
@@ -479,8 +573,11 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Lintasan-MITM, X-Lintasan-Thread-Id, X-Lintasan-Agent-Id, X-Agent-Id, X-Lintasan-Session-Id, X-Session-Id, X-Lintasan-Reset-Session")
 		w.Header().Set("Access-Control-Expose-Headers", "X-Lintasan-Thread-Id, X-Lintasan-Agent-Id, X-Lintasan-Continuation-Mode")
 		if r.Method == "OPTIONS" {
@@ -587,8 +684,19 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			}
 		}
 
-		// Login is always reachable so users can obtain a token.
+		// Login is always reachable so users can obtain a token, throttled per IP
+		// to mitigate password brute-force attacks.
 		if path == "/api/auth/login" && r.Method == http.MethodPost {
+			if s.loginLimiter != nil {
+				ip := netutil.ClientIP(r)
+				if !s.loginLimiter.AllowIP(ip) {
+					w.Header().Set("Content-Type", "application/json")
+					w.Header().Set("Retry-After", "60")
+					w.WriteHeader(http.StatusTooManyRequests)
+					json.NewEncoder(w).Encode(map[string]string{"error": "too many login attempts, please try again later"})
+					return
+				}
+			}
 			next.ServeHTTP(w, r)
 			return
 		}
@@ -625,6 +733,14 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 				})
 				return
 			}
+			// Enforce RBAC: non-admin dashboard users cannot access admin-only
+			// endpoints (backups, settings, credentials, mutations, etc.).
+			if user.Role != "admin" && isAdminOnlyRoute(r.Method, path) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				json.NewEncoder(w).Encode(map[string]string{"error": "admin access required"})
+				return
+			}
 			next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), auth.UserContextKey, user)))
 			return
 		}
@@ -635,17 +751,25 @@ func (s *Server) authMiddleware(next http.Handler) http.Handler {
 			token := strings.TrimPrefix(authHeader, "Bearer ")
 			if dbKey, _ := s.db.GetSetting("master_key"); dbKey != "" &&
 				subtle.ConstantTimeCompare([]byte(token), []byte(dbKey)) == 1 {
-				next.ServeHTTP(w, r)
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authPrincipalCtxKey{}, authPrincipalMasterKey)))
 				return
 			}
 			if s.cfg.MasterKey != "" &&
 				subtle.ConstantTimeCompare([]byte(token), []byte(s.cfg.MasterKey)) == 1 {
-				next.ServeHTTP(w, r)
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authPrincipalCtxKey{}, authPrincipalMasterKey)))
 				return
 			}
-			// 3) Dashboard-issued API keys.
+			// 3) Dashboard-issued API keys — strictly scoped to proxy data-plane
+			// endpoints (/v1/*, /v1beta/*, /mcp*). They must never reach /api/*
+			// management or /metrics endpoints.
 			if s.validDashboardAPIKey(token) {
-				next.ServeHTTP(w, r)
+				if !isProxyDataPlanePath(path) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusForbidden)
+					json.NewEncoder(w).Encode(map[string]string{"error": "api key is scoped to proxy endpoints only"})
+					return
+				}
+				next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), authPrincipalCtxKey{}, authPrincipalAPIKey)))
 				return
 			}
 		}
