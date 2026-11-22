@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { SvelteSet } from 'svelte/reactivity';
   import { toasts, dismissToast, type ToastItem } from '$lib/toast';
   import { CheckCircle2, CircleAlert, Info, TriangleAlert, X } from 'lucide-svelte';
 
@@ -15,16 +16,19 @@
     warning: 'var(--color-warning-light)'
   };
 
-  let dismissed = $state<Set<number>>(new Set());
+  let dismissed = new SvelteSet<number>();
 
   function handleDismiss(id: number) {
     dismissed.add(id);
-    setTimeout(() => dismissToast(id), 200);
+    setTimeout(() => {
+      dismissToast(id);
+      dismissed.delete(id);
+    }, 200);
   }
 </script>
 
 {#if $toasts.length > 0}
-  <div class="toast-container">
+  <div class="toast-container" role="status" aria-live="polite" aria-atomic="false">
     {#each $toasts as toast (toast.id)}
       <div
         class="toast"

@@ -41,7 +41,7 @@
   let statsError = $state('');
   let logsError = $state('');
   let logsAvailable = $state(false);
-  let eventSource: EventSource | null = null;
+  let sseAbort: AbortController | null = null;
   let sseConnected = $state(false);
   let lastSseUpdate = $state<string | null>(null);
   let retrievedAt = $state<Date | null>(null);
@@ -73,18 +73,39 @@
     loading = false;
   }
 
-  onMount(() => {
-    loadAnalytics();
-
-    if (typeof window !== 'undefined' && 'EventSource' in window) {
-      try {
-        eventSource = new EventSource('/api/analytics/stream');
-        eventSource.onopen = () => {
-          sseConnected = true;
-        };
-        eventSource.addEventListener('stats', (e) => {
+  async function connectStatsStream() {
+    if (typeof window === 'undefined') return;
+    sseAbort?.abort();
+    const ctrl = new AbortController();
+    sseAbort = ctrl;
+    try {
+      // Use api.raw() so Authorization: Bearer is sent (native EventSource cannot send headers).
+      const res = await api.raw('/api/analytics/stream', {
+        headers: { Accept: 'text/event-stream' },
+        signal: ctrl.signal
+      });
+      if (!res || !res.ok || !res.body) {
+        sseConnected = false;
+        return;
+      }
+      sseConnected = true;
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const events = buffer.split(/\r?\n\r?\n/);
+        buffer = events.pop() ?? '';
+        for (const evt of events) {
+          const dataLines = evt
+            .split(/\r?\n/)
+            .filter((line) => line.startsWith('data:'))
+            .map((line) => line.slice(5).trim());
+          if (!dataLines.length) continue;
           try {
-            const data = JSON.parse(e.data);
+            const data = JSON.parse(dataLines.join('\n'));
             if (data && stats) {
               if (data.total_requests != null) stats.total_requests = data.total_requests;
               if (data.avg_latency != null) stats.avg_latency = data.avg_latency;
@@ -94,19 +115,22 @@
               lastSseUpdate = new Date().toLocaleTimeString();
             }
           } catch {}
-        });
-        eventSource.onerror = () => {
-          sseConnected = false;
-        };
-      } catch {}
+        }
+      }
+      sseConnected = false;
+    } catch {
+      sseConnected = false;
     }
+  }
+
+  onMount(() => {
+    loadAnalytics();
+    connectStatsStream();
   });
 
   onDestroy(() => {
-    if (eventSource) {
-      eventSource.close();
-      eventSource = null;
-    }
+    sseAbort?.abort();
+    sseAbort = null;
   });
 
   let providerBreakdown = $derived.by(() => {

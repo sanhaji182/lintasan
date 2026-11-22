@@ -86,12 +86,27 @@
     resetMode = null;
   }
 
+  let hasStoredMasterKey = $state(false);
+
+  const SENSITIVE_SETTING_KEYS = new Set(['master_key', 'jwt_secret', 'api_keys']);
+  function isSensitiveSettingKey(key: string): boolean {
+    if (SENSITIVE_SETTING_KEYS.has(key)) return true;
+    const k = key.toLowerCase();
+    return ['secret', 'password', 'api_key', 'apikey', 'token', 'private_key'].some((m) => k.includes(m));
+  }
+
   async function loadSettings() {
     try {
       const res = await api.get<{ data: Record<string, any> }>('/api/settings');
       const raw = res.data || res;
+      hasStoredMasterKey = Boolean(raw?.master_key);
       const parsed: Record<string, any> = {};
       for (const [key, value] of Object.entries(raw)) {
+        // Never pre-fill masked sensitive secrets into editable state so saving
+        // unrelated toggles cannot clobber stored secrets with "xxxx...yyyy".
+        if (isSensitiveSettingKey(key)) {
+          continue;
+        }
         if (typeof value === 'string') {
           try {
             const parsedVal = JSON.parse(value);
@@ -109,10 +124,9 @@
       }
       settings = {
         master_key: '',
-        api_keys: '',
         aliases: '',
         port: 20180,
-        base_url: 'https://lintasan.sans.biz.id',
+        base_url: typeof window !== 'undefined' ? window.location.origin : '',
         log_level: 'info',
         max_retries: 3,
         request_timeout: 30000,
@@ -139,7 +153,26 @@
     error = '';
     success = '';
     try {
-      await api.put('/api/settings', settings);
+      // Only send master_key when the operator explicitly enters a new value;
+      // never echo masked or empty sensitive keys back to PUT /api/settings.
+      const payload: Record<string, any> = {};
+      for (const [key, value] of Object.entries(settings)) {
+        if (key === 'master_key') {
+          if (typeof value === 'string' && value.trim() !== '') {
+            payload[key] = value.trim();
+          }
+          continue;
+        }
+        if (isSensitiveSettingKey(key)) {
+          continue;
+        }
+        payload[key] = value;
+      }
+      await api.put('/api/settings', payload);
+      if (payload.master_key) {
+        hasStoredMasterKey = true;
+        settings.master_key = '';
+      }
       success = 'Settings saved successfully';
       showToast('Settings saved successfully', 'success');
       setTimeout(() => success = '', 3000);
@@ -159,8 +192,17 @@
     }))) return;
     settings = {
       master_key: '',
-      api_keys: '',
-      aliases: ''
+      aliases: '',
+      port: 20180,
+      base_url: typeof window !== 'undefined' ? window.location.origin : '',
+      log_level: 'info',
+      max_retries: 3,
+      request_timeout: 30000,
+      cache_enabled: true,
+      rate_limit_enabled: false,
+      cors_enabled: true,
+      oauth_ide_enabled: false,
+      responses_api_enabled: false
     };
   }
 </script>
@@ -476,7 +518,8 @@
             id="setting-master-key"
             class="input-field"
             type="password"
-            placeholder="Enter master key"
+            autocomplete="new-password"
+            placeholder={hasStoredMasterKey ? '•••• stored (leave blank to keep)' : 'Enter master key'}
             bind:value={settings.master_key}
           />
         </div>

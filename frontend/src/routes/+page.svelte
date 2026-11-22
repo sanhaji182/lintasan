@@ -7,7 +7,6 @@
     Star, ArrowUpRight, ChevronRight, Layers,
     BarChart3, Cpu, BookOpen
   } from 'lucide-svelte';
-  import { api } from '$lib/api';
   import { deriveLandingMetrics } from '$lib/landing-metrics';
   import LogoMark from '$lib/components/LogoMark.svelte';
   import BrowserMockup from '$lib/components/BrowserMockup.svelte';
@@ -91,8 +90,17 @@
     const token = localStorage.getItem('lintasan_token');
     if (!token) { checkingAuth = false; return; }
     try {
-      await api.get('/api/auth/me');
-      isAuthenticated = true;
+      // Use fetch directly so an expired token on the public landing page
+      // silently clears local state instead of forcing a redirect to /login.
+      const res = await fetch('/api/auth/me', {
+        headers: { Authorization: `Bearer ${token}` }
+      });
+      if (res.ok) {
+        isAuthenticated = true;
+      } else {
+        localStorage.removeItem('lintasan_token');
+        localStorage.removeItem('lintasan_user');
+      }
     } catch {
       localStorage.removeItem('lintasan_token');
       localStorage.removeItem('lintasan_user');

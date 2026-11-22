@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from 'svelte';
+  import { onDestroy, onMount, tick } from 'svelte';
   import { api } from '$lib/api';
   import {
     Send, Plus, Trash2, MessageSquare, ChevronDown, ChevronRight,
@@ -74,6 +74,11 @@
   onMount(async () => {
     await loadConversations();
     loading = false;
+  });
+
+  onDestroy(() => {
+    abortCtrl?.abort();
+    abortCtrl = null;
   });
 
   async function loadConversations() {
@@ -473,7 +478,12 @@
   // what chat replies actually contain.
   function render(content: string): string {
     const escape = (s: string) =>
-      s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+      s
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
 
     const parts = content.split(/```/);
     let out = '';
@@ -490,7 +500,7 @@
         t = t.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
         t = t.replace(/(^|\s)\*([^*\n]+)\*/g, '$1<em>$2</em>');
         t = t.replace(
-          /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
+          /\[([^\]]+)\]\((https?:\/\/[^\s)"'&<>]+)\)/g,
           '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>'
         );
         // Preserve paragraph breaks without letting raw HTML through.

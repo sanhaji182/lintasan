@@ -2531,23 +2531,8 @@
 
                     <div class="conn-row-meta">
                       {#if conn.api_key}
-                        <div class="conn-key-pill" title={conn.api_key}>
+                        <div class="conn-key-pill" title="API key stored (masked for security)">
                           <span class="conn-key-text">{maskKey(conn.api_key)}</span>
-                          <button 
-                            class="conn-key-copy-btn" 
-                            onclick={async (e) => { 
-                              e.stopPropagation(); 
-                              try { 
-                                await navigator.clipboard.writeText(conn.api_key || ''); 
-                                showToast('API key copied', 'success', 2000); 
-                              } catch { 
-                                showToast('Copy failed', 'error'); 
-                              } 
-                            }} 
-                            title="Copy API key"
-                          >
-                            <Copy size={11} />
-                          </button>
                         </div>
                       {:else if conn.oauth_provider}
                         <a
@@ -2655,9 +2640,6 @@
                             {/if}
                             {#if !conn.pool_id}
                               <button class="conn-dropdown-item" onclick={() => { openMenuConnId = null; poolEditText = conn.pool_id || ''; editingPool = conn.id; }}><Layers size={13} /> Edit Pool</button>
-                            {/if}
-                            {#if !conn.oauth_provider}
-                              <button class="conn-dropdown-item" onclick={async () => { openMenuConnId = null; try { await navigator.clipboard.writeText(conn.api_key || ''); showToast('API key copied', 'success', 2000); } catch { showToast('Copy failed', 'error'); } }}><Copy size={13} /> Copy Full Key</button>
                             {/if}
                             <div class="conn-dropdown-divider"></div>
                             <button class="conn-dropdown-item conn-dropdown-danger" onclick={() => { openMenuConnId = null; deleteConn(conn.id); }}><Trash2 size={13} /> Delete</button>
