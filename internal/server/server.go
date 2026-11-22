@@ -29,6 +29,7 @@ import (
 	"github.com/sanhaji182/lintasan-go/internal/mitm"
 	"github.com/sanhaji182/lintasan-go/internal/models"
 	"github.com/sanhaji182/lintasan-go/internal/netutil"
+	"github.com/sanhaji182/lintasan-go/internal/otel"
 	"github.com/sanhaji182/lintasan-go/internal/plugin"
 	"github.com/sanhaji182/lintasan-go/internal/ratelimit"
 	"github.com/sanhaji182/lintasan-go/internal/rtk"
@@ -92,6 +93,8 @@ type Server struct {
 
 	// loginLimiter throttles POST /api/auth/login attempts per client IP.
 	loginLimiter *ratelimit.Limiter
+	// otelExporter exports GenAI spans via OTLP/HTTP when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+	otelExporter *otel.Exporter
 }
 
 type authPrincipalCtxKey struct{}
@@ -193,6 +196,7 @@ func New(cfg *config.Config, database *db.DB) *Server {
 	s.metrics.RegisterCollector(memorySearchCollector)
 	s.metrics.RegisterCollector(cacheCollector)
 	s.metrics.RegisterCollector(responsesCollector)
+	s.metrics.RegisterCollector(metrics.TTFTCollector)
 	s.metrics.RegisterCollector(metrics.RuntimeCollector)
 
 	// muse2api sidecar admin proxy. Configuration is env-only so the admin key
@@ -231,6 +235,14 @@ func New(cfg *config.Config, database *db.DB) *Server {
 	s.oauthMgr = auth.NewOAuthManager(database)
 	s.proxy = NewProxyHandler(cfg, database)
 	s.proxy.SetOAuthManager(s.oauthMgr)
+	otelCfg := otel.ConfigFromEnv(version.Version)
+	if otelCfg.Endpoint == "" && database != nil {
+		if ep, err := database.GetSetting("otel_otlp_endpoint"); err == nil && strings.TrimSpace(ep) != "" {
+			otelCfg.Endpoint = strings.TrimSpace(ep)
+		}
+	}
+	s.otelExporter = otel.NewExporter(otelCfg)
+	s.proxy.otelExporter = s.otelExporter
 	s.memHandler = NewMemoryHandler(s.proxy.mem)
 
 	// OAuth manager also used by dashboard OAuth handlers
@@ -387,6 +399,9 @@ func (s *Server) Start() error {
 		}
 		if s.proxy != nil && s.proxy.rl != nil {
 			s.proxy.rl.Shutdown()
+		}
+		if s.otelExporter != nil {
+			s.otelExporter.Shutdown(shutdownCtx)
 		}
 		return <-errCh
 	}
@@ -662,7 +677,7 @@ func (s *Server) corsMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Access-Control-Allow-Origin", "*")
 		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Request-ID, traceparent, X-Lintasan-MITM, X-Lintasan-Thread-Id, X-Lintasan-Agent-Id, X-Agent-Id, X-Lintasan-Session-Id, X-Session-Id, X-Lintasan-Reset-Session")
-		w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, traceparent, X-Lintasan-Thread-Id, X-Lintasan-Agent-Id, X-Lintasan-Continuation-Mode")
+		w.Header().Set("Access-Control-Expose-Headers", "X-Request-ID, traceparent, X-Lintasan-TTFT-Ms, X-Lintasan-Key-ID, X-Lintasan-Thread-Id, X-Lintasan-Agent-Id, X-Lintasan-Continuation-Mode")
 		if r.Method == "OPTIONS" {
 			w.WriteHeader(http.StatusNoContent)
 			return

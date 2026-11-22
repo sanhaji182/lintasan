@@ -36,6 +36,7 @@ import (
 	"github.com/sanhaji182/lintasan-go/internal/mlrouter"
 	"github.com/sanhaji182/lintasan-go/internal/netutil"
 	"github.com/sanhaji182/lintasan-go/internal/optimizer"
+	"github.com/sanhaji182/lintasan-go/internal/otel"
 	"github.com/sanhaji182/lintasan-go/internal/plugin"
 	"github.com/sanhaji182/lintasan-go/internal/provider"
 	"github.com/sanhaji182/lintasan-go/internal/qoder"
@@ -71,6 +72,7 @@ type ProxyHandler struct {
 	mlr           mlrouter.ModelPair          // ML router model pair config
 	costCalc      *cost.Calculator            // cost calculator for cost-based routing
 	costTracker   *cost.Tracker               // persistent cost & savings tracker
+	otelExporter  *otel.Exporter              // optional OTLP/HTTP GenAI span exporter
 	telemetry     *proxyTelemetry             // structured telemetry counters
 	qualityMu     sync.RWMutex                // protects qualityScores
 	qualityScores map[string]connQualityScore // quality feedback loop per connection
@@ -995,6 +997,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 			w.WriteHeader(hedgeResp.StatusCode)
 			w.Write(b)
 			p.logRequest(resolvedModel, hedgeConn.ID, hedgeConn.Name, hedgeConn.oauthSessionID, hedgeResp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel)
+			p.emitGenAISpan(r, start, hedgeConn.Name, model, resolvedModel, hedgeResp.StatusCode, tokensIn, tokensOut, 0, 0, false, false, "")
 			if exactCacheEnabled && !stream && hedgeResp.StatusCode == 200 {
 				params := cacheParamsFromRequest(req)
 				_ = cache.SaveExactMatch(p.db.Conn(), model, messages, params, string(b), tokensIn, tokensOut, 3600)
@@ -1486,7 +1489,7 @@ retryPass:
 				// into the next candidate is a behaviour change beyond this fix; the
 				// failure surfaces as a typed error frame exactly as it did before. See
 				// `streamCommit.makeStreamFailure`.
-				commit := &streamCommit{}
+				commit := &streamCommit{requestStart: start}
 				qCostStream := costSample{}
 				var streamErr error
 
@@ -1658,6 +1661,10 @@ retryPass:
 					}
 
 					p.logRequestCost(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostStream)
+					if ttft := commit.TTFT(); ttft > 0 {
+						metrics.ObserveTTFT(ttft.Seconds())
+					}
+					p.emitGenAISpan(r, start, conn.Name, model, resolvedModel, resp.StatusCode, tokensIn, tokensOut, qCostStream.CachedTokens, commit.TTFT().Milliseconds(), true, false, "")
 
 					if comboName != "" && resp.StatusCode == 200 {
 						p.cmb.RecordSuccess(comboName)
@@ -1817,6 +1824,7 @@ retryPass:
 			w.WriteHeader(resp.StatusCode)
 			w.Write(b)
 			p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostNonStream)
+			p.emitGenAISpan(r, start, conn.Name, model, candidateModel, resp.StatusCode, tokensIn, tokensOut, qCostNonStream.CachedTokens, 0, false, false, "")
 
 			if comboName != "" && resp.StatusCode == 200 {
 				p.cmb.RecordSuccess(comboName)
@@ -3215,6 +3223,35 @@ func (p *ProxyHandler) logRequestCost(model, connID, provider, oauthSessionID st
 	if connID != "" {
 		p.observeQuality(connID, status, latencyMs)
 	}
+}
+
+func (p *ProxyHandler) emitGenAISpan(r *http.Request, start time.Time, providerName, reqModel, respModel string, status, inTok, outTok, cachedTok int, ttftMs int64, stream, cacheHit bool, errMsg string) {
+	if p == nil || p.otelExporter == nil {
+		return
+	}
+	var keyID string
+	if pol := virtualKeyPolicyFromContext(r); pol != nil {
+		keyID = pol.ID
+	}
+	p.otelExporter.Record(otel.GenAISpan{
+		Name:          "gen_ai.chat",
+		Traceparent:   r.Header.Get("traceparent"),
+		StartTime:     start,
+		EndTime:       time.Now(),
+		Provider:      providerName,
+		RequestModel:  reqModel,
+		ResponseModel: respModel,
+		StatusCode:    status,
+		InputTokens:   inTok,
+		OutputTokens:  outTok,
+		CachedTokens:  cachedTok,
+		TTFTMs:        ttftMs,
+		Stream:        stream,
+		CacheHit:      cacheHit,
+		RequestID:     r.Header.Get("X-Request-ID"),
+		KeyID:         keyID,
+		ErrorMsg:      errMsg,
+	})
 }
 
 func (p *ProxyHandler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) {

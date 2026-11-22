@@ -44,6 +44,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
+	"time"
 
 	"github.com/sanhaji182/lintasan-go/internal/qoder"
 )
@@ -53,6 +55,8 @@ import (
 type streamCommit struct {
 	statusWritten bool
 	bodyWritten   bool
+	requestStart  time.Time
+	firstTokenAt  time.Time
 
 	// deferred holds SSE frames that arrived before the response was viable —
 	// role-only chunks, keep-alives, metadata. They are not written yet because
@@ -60,6 +64,18 @@ type streamCommit struct {
 	// them. They are flushed, in order, immediately before the first frame that
 	// does commit.
 	deferred []byte
+}
+
+// TTFT returns the time-to-first-content-token duration, or 0 if not recorded.
+func (c *streamCommit) TTFT() time.Duration {
+	if c == nil || c.requestStart.IsZero() || c.firstTokenAt.IsZero() {
+		return 0
+	}
+	d := c.firstTokenAt.Sub(c.requestStart)
+	if d < 0 {
+		return 0
+	}
+	return d
 }
 
 // MarkStatusWritten records that the response status is on the wire.
@@ -100,6 +116,18 @@ func (c *streamCommit) FlushHeaders(w http.ResponseWriter, status int) {
 func (c *streamCommit) WriteFrame(w http.ResponseWriter, flusher http.Flusher, frame []byte) error {
 	if len(frame) == 0 {
 		return nil
+	}
+	// Record TTFT on the first client-visible frame and attach X-Lintasan-TTFT-Ms
+	// before headers are flushed onto the wire.
+	if c.firstTokenAt.IsZero() {
+		c.firstTokenAt = time.Now()
+		if !c.statusWritten && !c.requestStart.IsZero() {
+			ttftMs := c.firstTokenAt.Sub(c.requestStart).Milliseconds()
+			if ttftMs < 0 {
+				ttftMs = 0
+			}
+			w.Header().Set("X-Lintasan-TTFT-Ms", strconv.FormatInt(ttftMs, 10))
+		}
 	}
 	// A caller that reaches here without having flushed headers (a provider emitting
 	// a frame before any explicit status) still needs a status on the wire.
