@@ -41,8 +41,20 @@ func (qt *QuotaTracker) Allow(connID string, tokens int) bool {
 
 	usage := GetQuota(qt.db, connID)
 	tokensToday, _ := usage["tokens_today"].(int)
+	tokensMonth, _ := usage["tokens_month"].(int)
+	requestsToday, _ := usage["requests_today"].(int)
+	requestsMonth, _ := usage["requests_month"].(int)
 
-	if limit.MaxTokensPerDay > 0 && int64(tokensToday+int(tokens)) > limit.MaxTokensPerDay {
+	if limit.MaxTokensPerDay > 0 && int64(tokensToday+tokens) > limit.MaxTokensPerDay {
+		return false
+	}
+	if limit.MaxTokensPerMonth > 0 && int64(tokensMonth+tokens) > limit.MaxTokensPerMonth {
+		return false
+	}
+	if limit.MaxRequestsPerDay > 0 && int64(requestsToday+1) > limit.MaxRequestsPerDay {
+		return false
+	}
+	if limit.MaxRequestsPerMonth > 0 && int64(requestsMonth+1) > limit.MaxRequestsPerMonth {
 		return false
 	}
 
@@ -92,6 +104,19 @@ func RecordQuota(db *sql.DB, connID string, tokens int) {
 		return
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
+		// Day rolled over within the same month: reset daily counters while
+		// preserving monthly accumulation instead of wiping tokens_month.
+		resMonth, errMonth := db.Exec(`
+			UPDATE quota_usage
+			SET tokens_today=?, requests_today=1, tokens_month=tokens_month+?, requests_month=requests_month+1,
+				last_reset_day=?, updated_at=datetime('now', 'localtime')
+			WHERE connection_id=? AND last_reset_month=?
+		`, tokens, tokens, day, connID, month)
+		if errMonth == nil && resMonth != nil {
+			if nm, _ := resMonth.RowsAffected(); nm > 0 {
+				return
+			}
+		}
 		db.Exec(`
 			INSERT OR REPLACE INTO quota_usage(connection_id, tokens_today, tokens_month, requests_today, requests_month, last_reset_day, last_reset_month)
 			VALUES(?, ?, ?, 1, 1, ?, ?)

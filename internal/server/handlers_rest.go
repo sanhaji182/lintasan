@@ -312,18 +312,16 @@ func backupRecord(name string, size int64, modTime time.Time) map[string]any {
 
 func (s *Server) handleBackupExport(w http.ResponseWriter, r *http.Request) {
 	dir := filepath.Join(s.cfg.DataDir, "backups")
-	os.MkdirAll(dir, 0755)
+	os.MkdirAll(dir, 0700)
 	name := fmt.Sprintf("lintasan-%s.db", time.Now().Format("20060102-150405"))
-	data, err := os.ReadFile(s.cfg.DBPath)
-	if err != nil {
-		writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"error": "failed to read database"})
-		return
-	}
 	dst := filepath.Join(dir, name)
-	if err := os.WriteFile(dst, data, 0644); err != nil {
+	// Use SQLite VACUUM INTO so WAL-mode snapshots are transactionally consistent,
+	// never torn, and protected with 0600 permissions.
+	if _, err := s.db.Conn().Exec("VACUUM INTO ?", dst); err != nil {
 		writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"error": "failed to write backup"})
 		return
 	}
+	_ = os.Chmod(dst, 0600)
 	var size int64
 	mt := time.Now()
 	if info, e := os.Stat(dst); e == nil {

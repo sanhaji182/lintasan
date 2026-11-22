@@ -157,7 +157,10 @@ func (p *ProxyHandler) applyMLRouting(model string, messages []any) (string, str
 	if !sentinel && p.getSetting("ml_router_enabled", "false") != "true" {
 		return "", "", false
 	}
-	if p.mlr.CheapModel == "" || p.mlr.ExpensiveModel == "" {
+	p.mlrMu.RLock()
+	pair := p.mlr
+	p.mlrMu.RUnlock()
+	if pair.CheapModel == "" || pair.ExpensiveModel == "" {
 		return "", "", false
 	}
 
@@ -169,7 +172,7 @@ func (p *ProxyHandler) applyMLRouting(model string, messages []any) (string, str
 		}
 	}
 
-	dec := mlrouter.Route(msgs, p.mlr)
+	dec := mlrouter.Route(msgs, pair)
 	if dec.Model == "" {
 		return "", "", false
 	}
@@ -251,7 +254,15 @@ func dedupMessages(messages []any) ([]any, int) {
 			continue
 		}
 		role, _ := m["role"].(string)
-		content, _ := m["content"].(string)
+		// Never deduplicate tool-role messages, assistant tool-call turns, or
+		// multimodal messages (non-string content) because their string content
+		// is empty/non-string and collapsing them corrupts agentic conversations.
+		content, isStr := m["content"].(string)
+		if role == "tool" || m["tool_calls"] != nil || m["tool_call_id"] != nil || !isStr || strings.TrimSpace(content) == "" {
+			out = append(out, raw)
+			lastSig = ""
+			continue
+		}
 		sig := role + "|" + strings.Join(strings.Fields(strings.TrimSpace(content)), " ")
 		if sig == lastSig {
 			seen++
@@ -383,15 +394,27 @@ func (p *ProxyHandler) prewarmConnectionPool() {
 	if err != nil {
 		return
 	}
-	defer rows.Close()
+	// Collect URLs and close cursor BEFORE issuing any outbound HTTP requests:
+	// holding sql.Rows open during network I/O starves SQLite's MaxOpenConns(1) pool.
+	var urls []string
 	for rows.Next() {
 		var baseURL string
-		if err := rows.Scan(&baseURL); err != nil || baseURL == "" {
+		if err := rows.Scan(&baseURL); err == nil && strings.TrimSpace(baseURL) != "" {
+			urls = append(urls, strings.TrimRight(strings.TrimSpace(baseURL), "/"))
+		}
+	}
+	rows.Close()
+
+	prewarmClient := &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: p.client.Transport,
+	}
+	for _, baseURL := range urls {
+		req, reqErr := http.NewRequest("GET", baseURL+"/health", nil)
+		if reqErr != nil {
 			continue
 		}
-		baseURL = strings.TrimRight(baseURL, "/")
-		req, _ := http.NewRequest("GET", baseURL+"/health", nil)
-		resp, err := p.client.Do(req)
+		resp, err := prewarmClient.Do(req)
 		if err == nil && resp != nil {
 			resp.Body.Close()
 		}
@@ -471,37 +494,40 @@ func (p *ProxyHandler) shouldHedge(stream, directMode bool, candidates []*Connec
 	return p.getSetting("hedged_requests_enabled", "true") == "true"
 }
 
-func (p *ProxyHandler) doHedgedUpstream(r *http.Request, candidates []*Connection, body []byte) (*Connection, *http.Response, error) {
+// doHedgedUpstream races two candidates with a staggered launch. The returned
+// cleanup function cancels the sibling request and MUST be called by the caller
+// AFTER finishing reading the winning resp.Body (calling cancel earlier would
+// abort reading the winner's body).
+func (p *ProxyHandler) doHedgedUpstream(r *http.Request, candidates []*Connection, body []byte) (*Connection, *http.Response, func(), error) {
 	if len(candidates) < 2 {
-		return nil, nil, fmt.Errorf("need >= 2 candidates")
+		return nil, nil, func() {}, fmt.Errorf("need >= 2 candidates")
 	}
 	type hr struct {
+		idx  int
 		conn *Connection
 		resp *http.Response
 		err  error
 	}
 	ch := make(chan hr, 2)
-	ctx, cancel := context.WithCancel(r.Context())
-	defer cancel()
+	ctxs := [2]context.Context{}
+	cancels := [2]context.CancelFunc{}
+	ctxs[0], cancels[0] = context.WithCancel(r.Context())
+	ctxs[1], cancels[1] = context.WithCancel(r.Context())
 
-	launch := func(conn *Connection, delay time.Duration) {
+	launch := func(idx int, conn *Connection, delay time.Duration) {
 		go func() {
+			ctx := ctxs[idx]
 			if delay > 0 {
 				select {
 				case <-time.After(delay):
 				case <-ctx.Done():
+					ch <- hr{idx: idx, err: ctx.Err()}
 					return
 				}
 			}
 			r2 := r.Clone(ctx)
 			resp, err := p.doUpstream(r2, conn, body)
-			select {
-			case ch <- hr{conn: conn, resp: resp, err: err}:
-			case <-ctx.Done():
-				if resp != nil {
-					resp.Body.Close()
-				}
-			}
+			ch <- hr{idx: idx, conn: conn, resp: resp, err: err}
 		}()
 	}
 
@@ -510,8 +536,8 @@ func (p *ProxyHandler) doHedgedUpstream(r *http.Request, candidates []*Connectio
 	if delay < 120*time.Millisecond {
 		delay = 120 * time.Millisecond
 	}
-	launch(candidates[0], 0)
-	launch(candidates[1], delay)
+	launch(0, candidates[0], 0)
+	launch(1, candidates[1], delay)
 
 	var firstErr string
 	for i := 0; i < 2; i++ {
@@ -532,11 +558,28 @@ func (p *ProxyHandler) doHedgedUpstream(r *http.Request, candidates []*Connectio
 			res.resp.Body.Close()
 			continue
 		}
-		cancel()
-		return res.conn, res.resp, nil
+		// Cancel only the losing candidate immediately; drain its response body
+		// asynchronously if it still finishes so no socket leaks.
+		loser := 1 - res.idx
+		cancels[loser]()
+		if i == 0 {
+			go func() {
+				other := <-ch
+				if other.resp != nil && other.resp.Body != nil {
+					other.resp.Body.Close()
+				}
+			}()
+		}
+		cleanup := func() {
+			cancels[res.idx]()
+			cancels[loser]()
+		}
+		return res.conn, res.resp, cleanup, nil
 	}
+	cancels[0]()
+	cancels[1]()
 	if firstErr == "" {
 		firstErr = "hedge failed"
 	}
-	return nil, nil, fmt.Errorf(firstErr)
+	return nil, nil, func() {}, fmt.Errorf(firstErr)
 }

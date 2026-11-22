@@ -10,8 +10,10 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/sanhaji182/lintasan-go/internal/auth"
@@ -343,7 +345,43 @@ func (s *Server) Start() error {
 		WriteTimeout: 300 * time.Second, // Long for streaming
 		IdleTimeout:  120 * time.Second,
 	}
-	return srv.ListenAndServe()
+
+	// Graceful shutdown on SIGINT / SIGTERM: drain in-flight HTTP/SSE requests,
+	// stop background limiters/MITM bridge, and return cleanly so main()'s
+	// deferred database.Close() checkpoints SQLite WAL.
+	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	errCh := make(chan error, 1)
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		return err
+	case <-sigCtx.Done():
+		fmt.Fprintln(os.Stderr, "Shutting down Lintasan gracefully...")
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(shutdownCtx); err != nil {
+			fmt.Fprintf(os.Stderr, "HTTP server shutdown error: %v\n", err)
+		}
+		if s.mitmProxy != nil {
+			_ = s.mitmProxy.Stop()
+		}
+		if s.loginLimiter != nil {
+			s.loginLimiter.Shutdown()
+		}
+		if s.proxy != nil && s.proxy.rl != nil {
+			s.proxy.rl.Shutdown()
+		}
+		return <-errCh
+	}
 }
 
 func (s *Server) routes() {

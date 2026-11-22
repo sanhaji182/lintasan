@@ -104,13 +104,14 @@ func (lb *LoadBalancer) RecordLatency(connID string, ms float64) {
 	} else {
 		tracker.ewma = tracker.alpha*ms + (1-tracker.alpha)*tracker.ewma
 	}
+	ewma := tracker.ewma
 	tracker.mu.Unlock()
 
 	// Also update the connection's Latency field for external reads.
 	lb.mu.Lock()
 	for i := range lb.conns {
 		if lb.conns[i].ID == connID {
-			lb.conns[i].Latency = tracker.ewma
+			lb.conns[i].Latency = ewma
 			break
 		}
 	}
@@ -124,19 +125,32 @@ func (lb *LoadBalancer) UpdateConnections(conns []Connection) {
 
 	lb.conns = make([]Connection, len(conns))
 	copy(lb.conns, conns)
+	activeIDs := make(map[string]struct{}, len(conns))
 	for i := range lb.conns {
+		id := lb.conns[i].ID
+		activeIDs[id] = struct{}{}
 		if lb.conns[i].Weight <= 0 {
 			lb.conns[i].Weight = 1
 		}
 		// Preserve existing latency data or create new tracker
-		if _, ok := lb.latencies[lb.conns[i].ID]; !ok {
-			lb.latencies[lb.conns[i].ID] = &latencyTracker{
+		tr, ok := lb.latencies[id]
+		if !ok {
+			tr = &latencyTracker{
 				ewma:  0,
 				alpha: 0.3,
 			}
+			lb.latencies[id] = tr
 		}
-		// Sync latency to connection
-		lb.conns[i].Latency = lb.latencies[lb.conns[i].ID].ewma
+		// Sync latency to connection safely under tracker lock
+		tr.mu.Lock()
+		lb.conns[i].Latency = tr.ewma
+		tr.mu.Unlock()
+	}
+	// Evict latency trackers for removed connections so the map never leaks.
+	for id := range lb.latencies {
+		if _, ok := activeIDs[id]; !ok {
+			delete(lb.latencies, id)
+		}
 	}
 }
 
@@ -197,7 +211,12 @@ func (lb *LoadBalancer) pickLeastLatency() (*Connection, error) {
 	best := active[0]
 	bestLatency := math.MaxFloat64
 	for _, c := range active {
-		lat := lb.latencies[c.ID].ewma
+		var lat float64
+		if tr, ok := lb.latencies[c.ID]; ok && tr != nil {
+			tr.mu.Lock()
+			lat = tr.ewma
+			tr.mu.Unlock()
+		}
 		// If no latency data yet, treat as 0 (prefer untested connections)
 		if lat < bestLatency {
 			bestLatency = lat

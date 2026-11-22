@@ -76,12 +76,14 @@ func (m *MultiAccountLB) Pick() (*Account, error) {
 		return nil, fmt.Errorf("multi-account: all accounts for provider %s are rate-limited", m.providerID)
 	}
 
-	// Round-robin among available accounts (sorted by priority)
+	// Round-robin among available accounts (sorted by priority).
+	// Return a copy so callers never hold a racing pointer into m.accounts.
 	rrIdx := atomic.AddUint64(&m.rrIndex, 1) - 1
 	chosen := available[rrIdx%uint64(len(available))]
 	idx := m.accountIndexLocked(chosen.ID)
 	if idx >= 0 {
-		return &m.accounts[idx], nil
+		copied := m.accounts[idx]
+		return &copied, nil
 	}
 	return &chosen, nil
 }

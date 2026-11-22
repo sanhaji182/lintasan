@@ -103,7 +103,11 @@ func (r *Registry) WritePrometheus(w io.Writer) {
 	copy(collectors, r.collectors)
 	series := make([]*httpSeries, 0, len(r.http))
 	for _, s := range r.http {
-		series = append(series, s)
+		// Deep-copy each series under lock so writeHTTPFamilies never races with ObserveHTTP.
+		cp := *s
+		cp.buckets = make([]uint64, len(s.buckets))
+		copy(cp.buckets, s.buckets)
+		series = append(series, &cp)
 	}
 	r.mu.Unlock()
 

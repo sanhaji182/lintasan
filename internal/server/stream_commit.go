@@ -192,6 +192,7 @@ func (c *streamCommit) Flush(w http.ResponseWriter, flusher http.Flusher) error 
 // nothing has been written.
 func pumpStreamToClient(body io.Reader, w http.ResponseWriter, flusher http.Flusher, commit *streamCommit) ([]byte, error) {
 	var collected []byte
+	const maxCollectedStreamBytes = 4 << 20 // 4 MiB cap to avoid OOM on huge streams
 	buf := make([]byte, 4096)
 	var pending []byte
 
@@ -203,18 +204,25 @@ func pumpStreamToClient(body io.Reader, w http.ResponseWriter, flusher http.Flus
 		n, er := body.Read(buf)
 		if n > 0 {
 			chunk := buf[:n]
-			collected = append(collected, chunk...)
+			if len(collected) < maxCollectedStreamBytes {
+				remain := maxCollectedStreamBytes - len(collected)
+				if len(chunk) > remain {
+					collected = append(collected, chunk[:remain]...)
+				} else {
+					collected = append(collected, chunk...)
+				}
+			}
 
 			// Work frame by frame: committing mid-frame would leave the client with
 			// a truncated event it cannot parse if the next read fails.
 			pending = append(pending, chunk...)
 			for {
-				idx := indexDoubleNewline(pending)
+				idx, sepLen := indexDoubleNewline(pending)
 				if idx < 0 {
 					break
 				}
-				frame := pending[:idx+2]
-				pending = pending[idx+2:]
+				frame := pending[:idx+sepLen]
+				pending = pending[idx+sepLen:]
 
 				switch {
 				case commit.Committing():
@@ -253,14 +261,18 @@ func pumpStreamToClient(body io.Reader, w http.ResponseWriter, flusher http.Flus
 	}
 }
 
-// indexDoubleNewline returns the index of the first "\n\n" in b, or -1.
-func indexDoubleNewline(b []byte) int {
+// indexDoubleNewline returns the index and delimiter length of the first SSE
+// event boundary ("\n\n" or "\r\n\r\n") in b, or (-1, 0).
+func indexDoubleNewline(b []byte) (int, int) {
 	for i := 0; i+1 < len(b); i++ {
 		if b[i] == '\n' && b[i+1] == '\n' {
-			return i
+			return i, 2
+		}
+		if i+3 < len(b) && b[i] == '\r' && b[i+1] == '\n' && b[i+2] == '\r' && b[i+3] == '\n' {
+			return i, 4
 		}
 	}
-	return -1
+	return -1, 0
 }
 
 // hasContent reports whether an SSE frame carries anything a client would render.
@@ -382,16 +394,27 @@ func (p *ProxyHandler) handleStreamFailure(f streamFailure, w http.ResponseWrite
 	return true
 }
 
-// classifyStreamFailure exposes the Qoder error taxonomy as (retryable, kind, detail).
-//
-// The taxonomy already existed in the qoder package and was reachable only from the
-// non-stream path. It is surfaced here so the streaming path cannot drift from it.
+// classifyStreamFailure maps Qoder errors using Qoder's taxonomy and treats
+// generic transport/stream errors from non-Qoder providers as retryable
+// pre-commit failures so failover works across all providers.
 func classifyStreamFailure(err error) (bool, string, string) {
+	if err == nil {
+		return false, "", ""
+	}
 	msg, kind, retryable := qoder.DescribeStreamError(err)
+	// qoder.DescribeStreamError falls back to ("...", "qoder_error", false) for
+	// any unrecognized non-Qoder error (such as io.ErrUnexpectedEOF or TCP resets
+	// on OpenAI/Antigravity). Treat those generic stream transport errors as
+	// retryable pre-commit failures instead of mislabeling them as qoder_error.
+	if kind == "qoder_error" {
+		if _, isQoderErr := err.(*qoder.UpstreamError); !isQoderErr {
+			return true, "stream_error", err.Error()
+		}
+	}
 	if kind == "" {
 		kind = "stream_error"
 	}
-	if msg == "" && err != nil {
+	if msg == "" {
 		msg = err.Error()
 	}
 	return retryable, kind, msg
@@ -404,6 +427,10 @@ func classifyStreamFailure(err error) (bool, string, string) {
 // explanation — so the diagnosis travels in the body, which is the only channel
 // still open. This mirrors the pre-buffering behaviour for the committed case.
 func (p *ProxyHandler) reportStreamFailure(w http.ResponseWriter, flusher http.Flusher, err error, kind, detail string) {
+	if w.Header().Get("Content-Type") == "" {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+	}
 	frame := fmt.Sprintf("data: {\"error\":{\"message\":%s,\"type\":%s}}\n\n",
 		jsonString(detail), jsonString(kind))
 	if _, werr := w.Write([]byte(frame)); werr != nil {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"strconv"
+	"strings"
 
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -14,7 +15,7 @@ type DB struct {
 }
 
 func Open(path string) (*DB, error) {
-	conn, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL")
+	conn, err := sql.Open("sqlite3", path+"?_journal_mode=WAL&_busy_timeout=5000&_synchronous=NORMAL&_foreign_keys=ON")
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
@@ -47,9 +48,6 @@ func (d *DB) Conn() *sql.DB {
 }
 
 func (d *DB) migrate() error {
-	// Drop old broken semantic_cache table if it exists (never functional, safe to drop)
-	d.conn.Exec(`DROP TABLE IF EXISTS semantic_cache`)
-
 	// Compatible with Node.js Lintasan schema
 	migrations := []string{
 		`CREATE TABLE IF NOT EXISTS settings (
@@ -306,12 +304,22 @@ func (d *DB) migrate() error {
 		`ALTER TABLE connections ADD COLUMN last_error_at TEXT DEFAULT NULL`,
 		`ALTER TABLE connections ADD COLUMN last_error_model TEXT DEFAULT NULL`,
 		`ALTER TABLE connections ADD COLUMN credit_limit_hits INTEGER NOT NULL DEFAULT 0`,
+		// Performance indexes for analytics, usage, cache expiry, audit, and webhooks.
+		`CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider)`,
+		`CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)`,
+		`CREATE INDEX IF NOT EXISTS idx_request_logs_connection_id ON request_logs(connection_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_response_cache_expires ON response_cache(expires_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_audit_events_created ON audit_events(created_at)`,
+		`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_wh ON webhook_deliveries(webhook_id, created_at)`,
 	}
 
 	for _, m := range migrations {
 		if _, err := d.conn.Exec(m); err != nil {
-			// Ignore "already exists" errors for indexes
-			continue
+			msg := strings.ToLower(err.Error())
+			if strings.Contains(msg, "duplicate column name") || strings.Contains(msg, "already exists") {
+				continue
+			}
+			fmt.Fprintf(os.Stderr, "Warning: migration statement error: %v\n", err)
 		}
 	}
 

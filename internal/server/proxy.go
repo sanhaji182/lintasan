@@ -33,6 +33,7 @@ import (
 	"github.com/sanhaji182/lintasan-go/internal/memory"
 	"github.com/sanhaji182/lintasan-go/internal/metrics"
 	"github.com/sanhaji182/lintasan-go/internal/mlrouter"
+	"github.com/sanhaji182/lintasan-go/internal/netutil"
 	"github.com/sanhaji182/lintasan-go/internal/optimizer"
 	"github.com/sanhaji182/lintasan-go/internal/plugin"
 	"github.com/sanhaji182/lintasan-go/internal/provider"
@@ -65,6 +66,7 @@ type ProxyHandler struct {
 	mem           *memory.MemoryStore         // vector memory (nil if Redis unavailable)
 	compressor    *compress.Compressor        // context compression
 	qf            *quality.Filter             // quality filter for multi-shot
+	mlrMu         sync.RWMutex                // protects mlr config during hot-reload
 	mlr           mlrouter.ModelPair          // ML router model pair config
 	costCalc      *cost.Calculator            // cost calculator for cost-based routing
 	telemetry     *proxyTelemetry             // structured telemetry counters
@@ -181,7 +183,11 @@ func NewProxyHandler(cfg *config.Config, database *db.DB) *ProxyHandler {
 	}
 	ph.breakers = make(map[string]*circuit.Breaker)
 	ph.lb = ph.initLoadBalancer()
-	ph.mem = memory.NewAuto(memory.Config{Addr: "", DataDir: "data"})
+	memDataDir := "data"
+	if ph.cfg != nil && strings.TrimSpace(ph.cfg.DataDir) != "" {
+		memDataDir = ph.cfg.DataDir
+	}
+	ph.mem = memory.NewAuto(memory.Config{Addr: "", DataDir: memDataDir})
 
 	// Initialize context compressor with default settings
 	// These can be overridden via settings if needed
@@ -319,10 +325,7 @@ func (p *ProxyHandler) applyRateLimit(w http.ResponseWriter, r *http.Request) bo
 		return true
 	}
 	apiKey := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-	clientIP := r.Header.Get("X-Forwarded-For")
-	if clientIP == "" {
-		clientIP = r.RemoteAddr
-	}
+	clientIP := netutil.ClientIP(r)
 
 	allowed, remaining := p.rl.AllowKey(apiKey, 0)
 	if !allowed {
@@ -354,14 +357,19 @@ func (p *ProxyHandler) getSettingFromDB(database *db.DB, key, def string) string
 // state so dashboard edits take effect WITHOUT a process restart. It refreshes
 // the ML router model pair + threshold and reinstalls quota limits.
 func (p *ProxyHandler) ReloadSmartRoutingConfig() {
-	p.mlr.CheapModel = p.getSetting("ml_router_cheap_model", "gpt-4o-mini")
-	p.mlr.ExpensiveModel = p.getSetting("ml_router_expensive_model", "gpt-4o")
-	p.mlr.Threshold = 0.5
+	cheap := p.getSetting("ml_router_cheap_model", "gpt-4o-mini")
+	expensive := p.getSetting("ml_router_expensive_model", "gpt-4o")
+	threshold := 0.5
 	if v, err := p.db.GetSetting("ml_router_threshold"); err == nil && v != "" {
 		if t, err := strconv.ParseFloat(v, 64); err == nil && t > 0 && t < 1 {
-			p.mlr.Threshold = t
+			threshold = t
 		}
 	}
+	p.mlrMu.Lock()
+	p.mlr.CheapModel = cheap
+	p.mlr.ExpensiveModel = expensive
+	p.mlr.Threshold = threshold
+	p.mlrMu.Unlock()
 	p.loadQuotaLimits(p.db)
 }
 
@@ -471,8 +479,14 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	}()
 	start := time.Now()
 
+	const maxProxyRequestBytes = 32 << 20 // 32 MiB request body cap
+	r.Body = http.MaxBytesReader(w, r.Body, maxProxyRequestBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		if strings.Contains(err.Error(), "request body too large") {
+			http.Error(w, `{"error":"request body too large"}`, http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, `{"error":"failed to read request body"}`, http.StatusBadRequest)
 		return
 	}
@@ -772,7 +786,8 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	}
 
 	if p.shouldHedge(stream, directMode || comboName != "", candidates) {
-		if hedgeConn, hedgeResp, hedgeErr := p.doHedgedUpstream(r, candidates, body); hedgeErr == nil && hedgeResp != nil {
+		if hedgeConn, hedgeResp, hedgeCleanup, hedgeErr := p.doHedgedUpstream(r, candidates, body); hedgeErr == nil && hedgeResp != nil {
+			defer hedgeCleanup()
 			defer hedgeResp.Body.Close()
 			w.Header().Set("X-Lintasan-Hedge", "hit")
 			for k, v := range hedgeResp.Header {
@@ -1003,7 +1018,18 @@ retryPass:
 					}
 					return true, err // retry on connection errors
 				}
-				if resp.StatusCode == 429 || resp.StatusCode >= 500 {
+				if resp.StatusCode == 429 {
+					// Return 429 directly to the candidate loop so Retry-After parsing,
+					// Qoder backoff hints, multi-account classified cooldowns, and
+					// cross-provider failover execute instead of burning 7s on the same key.
+					return false, nil
+				}
+				if resp.StatusCode >= 500 {
+					// When alternate candidates exist, fail over immediately via the
+					// candidate loop instead of retrying the failing upstream 3 times.
+					if i < len(candidates)-1 {
+						return false, nil
+					}
 					resp.Body.Close()
 					return true, fmt.Errorf("upstream returned %d", resp.StatusCode)
 				}
@@ -1053,12 +1079,12 @@ retryPass:
 				continue
 			}
 
-			defer resp.Body.Close()
 			lastStatusCode = resp.StatusCode
 
 			// On 4xx/5xx errors (e.g. 400 insufficient credits, 402, 404, 5xx) with more candidates: fallback
 			if resp.StatusCode >= 400 && resp.StatusCode != 429 && resp.StatusCode != 401 && resp.StatusCode != 403 && i < len(candidates)-1 {
-				b, _ := io.ReadAll(resp.Body)
+				b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+				resp.Body.Close()
 				lastErr = string(b)
 				breaker.Failure()
 				p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
@@ -1073,7 +1099,8 @@ retryPass:
 
 			// On 429: circuit breaker + fallback
 			if resp.StatusCode == 429 {
-				b, _ := io.ReadAll(resp.Body)
+				b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+				resp.Body.Close()
 				lastErr = string(b)
 				lastStatusCode = resp.StatusCode
 				// Generic provider backoff: honour a standard Retry-After header
@@ -1154,11 +1181,23 @@ retryPass:
 					}
 					p.logRequest(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
 
-					if poolResp, poolAcct := p.retryPoolAccounts(r, conn, body, resolvedModel, start, taskClass, modeLabel, &lastErr, &lastStatusCode); poolResp != nil {
-						resp = poolResp
-						poolAccountID = poolAcct
-						w.Header().Set("X-Lintasan-Pool-Retry", conn.PoolID)
-						recovered = true
+					if poolResp, poolAcct := p.retryPoolAccounts(r, conn, candidateBody, candidateModel, start, taskClass, modeLabel, &lastErr, &lastStatusCode); poolResp != nil {
+						if poolResp.StatusCode < 400 {
+							resp = poolResp
+							poolAccountID = poolAcct
+							w.Header().Set("X-Lintasan-Pool-Retry", conn.PoolID)
+							recovered = true
+						} else {
+							pb, _ := io.ReadAll(io.LimitReader(poolResp.Body, 1<<20))
+							poolResp.Body.Close()
+							lastErr = string(pb)
+							lastStatusCode = poolResp.StatusCode
+							if poolResp.StatusCode == 429 {
+								p.recordMultiAccountResultClassified(conn.PoolID, poolAcct, false, true, lastErr)
+							} else {
+								p.recordMultiAccountResult(conn.PoolID, poolAcct, false, false)
+							}
+						}
 					}
 				} else {
 					p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
@@ -1195,9 +1234,11 @@ retryPass:
 					continue
 				}
 				// recovered: fall through to the success path with the new response.
-				defer resp.Body.Close()
 				lastStatusCode = resp.StatusCode
 			}
+			// We are now on the success/terminal path for this candidate; ensure
+			// resp.Body is closed when HandleChatCompletions returns.
+			defer resp.Body.Close()
 
 			// Success! Record to breaker
 			breaker.Success()
@@ -2463,13 +2504,11 @@ func (p *ProxyHandler) buildAutoProviders() ([]combo.Provider, map[string]*Conne
 	}
 	defer rows.Close()
 
-	var providers []combo.Provider
-	connByID := map[string]*Connection{}
-	modelByID := map[string]string{}
-
-	p.qualityMu.RLock()
-	defer p.qualityMu.RUnlock()
-
+	type scannedAutoRow struct {
+		conn    Connection
+		modelID string
+	}
+	var scanned []scannedAutoRow
 	for rows.Next() {
 		var c Connection
 		var modelID sql.NullString
@@ -2477,19 +2516,32 @@ func (p *ProxyHandler) buildAutoProviders() ([]combo.Provider, map[string]*Conne
 			&c.AuthHeader, &c.AuthPrefix, &c.IsActive, &c.Priority, &modelID) != nil {
 			continue
 		}
-		p.applyConnectionAuth(&c)
 		if !modelID.Valid || modelID.String == "" {
 			continue // no usable model on this connection
 		}
+		scanned = append(scanned, scannedAutoRow{conn: c, modelID: modelID.String})
+	}
+	// Close rows BEFORE calling applyConnectionAuth / quotaRemainingFraction:
+	// SQLite's MaxOpenConns(1) deadlocks if a nested query runs while rows is open.
+	rows.Close()
+
+	var providers []combo.Provider
+	connByID := map[string]*Connection{}
+	modelByID := map[string]string{}
+
+	for _, row := range scanned {
+		c := row.conn
+		p.applyConnectionAuth(&c)
 		cc := c
 		connByID[c.ID] = &cc
-		modelByID[c.ID] = modelID.String
+		modelByID[c.ID] = row.modelID
 
 		// Live metrics: default to neutral, override from the quality feedback loop.
 		health := 80
 		successRate := 0.8
 		latency := 500.0
 		var lastUsed time.Time
+		p.qualityMu.RLock()
 		if q, ok := p.qualityScores[c.ID]; ok {
 			successRate = q.SuccessEWMA
 			health = int(q.SuccessEWMA * 100)
@@ -2498,6 +2550,7 @@ func (p *ProxyHandler) buildAutoProviders() ([]combo.Provider, map[string]*Conne
 			}
 			lastUsed = q.UpdatedAt
 		}
+		p.qualityMu.RUnlock()
 		// Quota remaining as a 0-1 fraction; 1.0 (full) when no limit configured.
 		quotaRemaining := p.quotaRemainingFraction(c.ID)
 		// Cost hint: "free"-named connections are treated as zero cost.
@@ -2509,7 +2562,7 @@ func (p *ProxyHandler) buildAutoProviders() ([]combo.Provider, map[string]*Conne
 		providers = append(providers, combo.Provider{
 			ID:             c.ID,
 			Name:           c.Name,
-			Model:          modelID.String,
+			Model:          row.modelID,
 			ConnectionID:   c.ID,
 			APIKey:         c.APIKey,
 			Health:         health,
@@ -2645,7 +2698,6 @@ func (p *ProxyHandler) connectionsForModelAndProvider(model, providerID string) 
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
 	var out []*Connection
 	for rows.Next() {
 		var c Connection
@@ -2655,15 +2707,19 @@ func (p *ProxyHandler) connectionsForModelAndProvider(model, providerID string) 
 		if provider.RoutingPoolIdentity(c.Format, c.BaseURL, c.ChatPath, c.PoolID) != providerID {
 			continue
 		}
-		p.applyConnectionAuth(&c)
 		c.TargetModel = model
 		out = append(out, &c)
+	}
+	// Close rows before applyConnectionAuth to avoid SQLite MaxOpenConns(1) deadlock.
+	rows.Close()
+	for _, c := range out {
+		p.applyConnectionAuth(c)
 	}
 	return out
 }
 
 func (p *ProxyHandler) connectionsForModelAndIDs(model string, ids []string) []*Connection {
-	query := `SELECT c.id, c.name, c.base_url, c.api_key, COALESCE(c.oauth_provider,''), c.format, c.chat_path, c.auth_header, c.auth_prefix, c.is_active, c.priority FROM discovered_models m JOIN connections c ON m.connection_id=c.id WHERE m.model_id=? AND m.is_active=1 AND c.is_active=1`
+	query := `SELECT c.id, c.name, c.base_url, c.api_key, COALESCE(c.oauth_provider,''), c.format, c.chat_path, c.auth_header, c.auth_prefix, c.is_active, c.priority, COALESCE(c.pool_id,'') FROM discovered_models m JOIN connections c ON m.connection_id=c.id WHERE m.model_id=? AND m.is_active=1 AND c.is_active=1`
 	args := []any{model}
 	var validIDs []string
 	for _, id := range ids {
@@ -2684,15 +2740,18 @@ func (p *ProxyHandler) connectionsForModelAndIDs(model string, ids []string) []*
 	if err != nil {
 		return nil
 	}
-	defer rows.Close()
 	var out []*Connection
 	for rows.Next() {
 		var c Connection
-		if rows.Scan(&c.ID, &c.Name, &c.BaseURL, &c.APIKey, &c.OAuthProvider, &c.Format, &c.ChatPath, &c.AuthHeader, &c.AuthPrefix, &c.IsActive, &c.Priority) == nil {
-			p.applyConnectionAuth(&c)
+		if rows.Scan(&c.ID, &c.Name, &c.BaseURL, &c.APIKey, &c.OAuthProvider, &c.Format, &c.ChatPath, &c.AuthHeader, &c.AuthPrefix, &c.IsActive, &c.Priority, &c.PoolID) == nil {
 			c.TargetModel = model
 			out = append(out, &c)
 		}
+	}
+	// Close rows before applyConnectionAuth to avoid SQLite MaxOpenConns(1) deadlock.
+	rows.Close()
+	for _, c := range out {
+		p.applyConnectionAuth(c)
 	}
 	return out
 }
@@ -2813,6 +2872,9 @@ var (
 // the cheapest way to distinguish "upstream dead" from "client gone".
 func failureUnlessClientGone(breaker *circuit.Breaker, ctx context.Context) {
 	if ctx.Err() != nil {
+		// Release any HalfOpen probe slot so client cancellation never wedges
+		// the circuit breaker permanently in StateHalfOpen.
+		breaker.ReleaseHalfOpen()
 		return
 	}
 	breaker.Failure()
@@ -2917,8 +2979,14 @@ func (p *ProxyHandler) logRequestCost(model, connID, provider, oauthSessionID st
 }
 
 func (p *ProxyHandler) HandleEmbeddings(w http.ResponseWriter, r *http.Request) {
+	const maxProxyRequestBytes = 32 << 20 // 32 MiB request body cap
+	r.Body = http.MaxBytesReader(w, r.Body, maxProxyRequestBytes)
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
+		if strings.Contains(err.Error(), "request body too large") {
+			http.Error(w, `{"error":"request body too large"}`, http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, `{"error":"failed to read request body"}`, http.StatusBadRequest)
 		return
 	}

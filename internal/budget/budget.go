@@ -47,13 +47,13 @@ func (b *Budget) RetryBudget(currentBudget int) int {
 }
 
 var (
-	codeRe       = regexp.MustCompile("(?i)\b(implement|build|create|develop|write|code|function|class|api|endpoint)\b")
-	debugRe      = regexp.MustCompile("(?i)\b(debug|fix|troubleshoot|error|bug|issue)\b")
-	explainRe    = regexp.MustCompile("(?i)\b(explain|describe|how|why|what is)\b")
-	compareRe    = regexp.MustCompile("(?i)\b(compare|vs|versus|difference|trade.?off)\b")
-	securityRe   = regexp.MustCompile("(?i)\b(security|auth|encrypt|vulnerab|hack)\b")
-	perfRe       = regexp.MustCompile("(?i)\b(performance|optimi[sz]e|scale|latency|throughput)\b")
-	archRe       = regexp.MustCompile("(?i)\b(architect|design|system|infrastructure|pattern)\b")
+	codeRe     = regexp.MustCompile(`(?i)\b(implement|build|create|develop|write|code|function|class|api|endpoint)\b`)
+	debugRe    = regexp.MustCompile(`(?i)\b(debug|fix|troubleshoot|error|bug|issue)\b`)
+	explainRe  = regexp.MustCompile(`(?i)\b(explain|describe|how|why|what is)\b`)
+	compareRe  = regexp.MustCompile(`(?i)\b(compare|vs|versus|difference|trade.?off)\b`)
+	securityRe = regexp.MustCompile(`(?i)\b(security|auth|encrypt|vulnerab|hack)\b`)
+	perfRe     = regexp.MustCompile(`(?i)\b(performance|optimi[sz]e|scale|latency|throughput)\b`)
+	archRe     = regexp.MustCompile(`(?i)\b(architect|design|system|infrastructure|pattern)\b`)
 )
 
 type features struct {

@@ -179,8 +179,13 @@ func (s *Server) handleBackupAction(w http.ResponseWriter, r *http.Request) {
 	switch action {
 	case "create":
 		name := fmt.Sprintf("lintasan-%s.db", time.Now().Format("20060102-150405"))
-		data, _ := os.ReadFile(s.cfg.DBPath)
-		os.WriteFile(filepath.Join(dir, name), data, 0644)
+		dst := filepath.Join(dir, name)
+		// Use SQLite VACUUM INTO for a consistent WAL-safe snapshot with 0600 permissions.
+		if _, err := s.db.Conn().Exec("VACUUM INTO ?", dst); err != nil {
+			writeJSONStatus(w, http.StatusInternalServerError, map[string]any{"error": "failed to create database backup"})
+			return
+		}
+		_ = os.Chmod(dst, 0600)
 		writeJSON(w, map[string]any{"status": "created", "filename": name})
 	case "export":
 		typ, _ := in["type"].(string)

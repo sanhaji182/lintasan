@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"sync"
+	"time"
 )
 
 // JSON-RPC 2.0 types
@@ -197,29 +198,22 @@ func (s *Server) HandleSSE(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-cache")
 	w.Header().Set("Connection", "keep-alive")
 
-	// Send endpoint event
-	fmt.Fprintf(w, "event: endpoint\ndata: /mcp/message\n\n")
+	// Send endpoint event pointing to the registered JSON-RPC HTTP endpoint.
+	fmt.Fprintf(w, "event: endpoint\ndata: /mcp\n\n")
 	flusher.Flush()
 
-	// Read messages from request body channel
+	// Keep the SSE stream open with periodic keepalive comments until the
+	// client disconnects (never busy-loop reading an empty GET request body).
+	ticker := time.NewTicker(30 * time.Second)
+	defer ticker.Stop()
 	for {
 		select {
 		case <-r.Context().Done():
 			return
-		default:
-			body, err := io.ReadAll(r.Body)
-			if err != nil {
+		case <-ticker.C:
+			if _, err := fmt.Fprintf(w, ": keepalive\n\n"); err != nil {
 				return
 			}
-
-			var req Request
-			if err := json.Unmarshal(body, &req); err != nil {
-				continue
-			}
-
-			resp := s.HandleJSONRPC(&req)
-			data, _ := json.Marshal(resp)
-			fmt.Fprintf(w, "event: message\ndata: %s\n\n", data)
 			flusher.Flush()
 		}
 	}

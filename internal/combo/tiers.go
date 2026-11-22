@@ -59,8 +59,8 @@ func NewTieredCombo(config TierConfig) *TieredCombo {
 // Resolve returns the provider list from the current active tier.
 // If the current tier is exhausted, it auto-downgrades to the next tier.
 func (tc *TieredCombo) Resolve() []Provider {
-	tc.mu.RLock()
-	defer tc.mu.RUnlock()
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
 
 	for i := tc.current; i < len(tc.tiers); i++ {
 		if tc.tierAvailable(i) {

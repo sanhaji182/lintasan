@@ -76,26 +76,14 @@ func ExtractReasoningContent(data []byte) []byte {
 		return data
 	}
 
-	// If content has no code but reasoning does, extract from reasoning
-	if hasReasoningCode {
+	// Only extract from reasoning when content is empty or a brief stub (<=80 chars)
+	// AND reasoning_content contains an actual code block. Never overwrite a real
+	// substantive prose answer (>80 chars) that happens to have code in reasoning.
+	if len(strings.TrimSpace(content)) <= 80 && hasReasoningCode {
 		extracted := extractFinalAnswer(reasoningContent)
 		if extracted != "" {
 			msg["content"] = extracted
 			// Keep reasoning_content for transparency
-			parsed["_reasoning_extracted"] = true
-
-			fixed, err := json.Marshal(parsed)
-			if err == nil {
-				return fixed
-			}
-		}
-	}
-	
-	// Content has text but no code — try extracting from reasoning anyway
-	if strings.TrimSpace(content) != "" && !hasContentCode && strings.TrimSpace(reasoningContent) != "" {
-		extracted := extractFinalAnswer(reasoningContent)
-		if extracted != "" {
-			msg["content"] = extracted
 			parsed["_reasoning_extracted"] = true
 
 			fixed, err := json.Marshal(parsed)

@@ -187,15 +187,14 @@ func (e *Engine) Resolve(name string) ([]ResolvedEntry, error) {
 // orderPriority returns entries with the sticky index first, then the rest.
 func (e *Engine) orderPriority(c *Combo) []Entry {
 	e.mu.RLock()
-	state := e.sticky[c.Name]
+	idx := 0
+	if state := e.sticky[c.Name]; state != nil {
+		idx = state.LastIndex
+	}
 	e.mu.RUnlock()
 
-	idx := 0
-	if state != nil {
-		idx = state.LastIndex
-		if idx < 0 || idx >= len(c.Entries) {
-			idx = 0
-		}
+	if idx < 0 || idx >= len(c.Entries) {
+		idx = 0
 	}
 
 	ordered := make([]Entry, 0, len(c.Entries))

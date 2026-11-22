@@ -130,6 +130,17 @@ func (b *Breaker) Success() {
 	}
 }
 
+// ReleaseHalfOpen releases a HalfOpen probe slot without recording a success or
+// failure (used when the client cancels a probe request mid-flight so the
+// breaker does not permanently wedge at halfOpenCount == halfOpenMax).
+func (b *Breaker) ReleaseHalfOpen() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.state == StateHalfOpen && b.halfOpenCount > 0 {
+		b.halfOpenCount--
+	}
+}
+
 // Failure records a failed request.
 //
 // In Closed: increments failure count; if threshold reached, transitions to Open.
