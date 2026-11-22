@@ -73,6 +73,7 @@ type ProxyHandler struct {
 	costCalc      *cost.Calculator            // cost calculator for cost-based routing
 	costTracker   *cost.Tracker               // persistent cost & savings tracker
 	otelExporter  *otel.Exporter              // optional OTLP/HTTP GenAI span exporter
+	shadowSem     chan struct{}               // bounds concurrent async shadow traffic mirrors
 	telemetry     *proxyTelemetry             // structured telemetry counters
 	qualityMu     sync.RWMutex                // protects qualityScores
 	qualityScores map[string]connQualityScore // quality feedback loop per connection
@@ -219,6 +220,7 @@ func NewProxyHandler(cfg *config.Config, database *db.DB) *ProxyHandler {
 	}
 
 	ph.telemetry = newProxyTelemetry()
+	ph.shadowSem = make(chan struct{}, 8)
 	ph.qualityScores = map[string]connQualityScore{}
 	ph.costCalc = cost.NewCalculator()
 	if database != nil {
@@ -876,6 +878,13 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		// rather than panic on an empty pool below.
 		http.Error(w, fmt.Sprintf(`{"error":"no eligible route for model %s"}`, model), http.StatusNotFound)
 		return
+	}
+
+	if len(candidates) > 1 {
+		if sla, ok := parseAdaptiveSLA(r, p.getSetting("adaptive_routing_enabled", "false") == "true"); ok {
+			candidates = p.rankCandidatesAdaptive(candidates, sla, resolvedModel)
+			w.Header().Set("X-Lintasan-Adaptive-Goal", string(sla.Goal))
+		}
 	}
 
 	if len(candidates) > 0 && candidates[0].TargetModel != "" {
@@ -1665,6 +1674,9 @@ retryPass:
 						metrics.ObserveTTFT(ttft.Seconds())
 					}
 					p.emitGenAISpan(r, start, conn.Name, model, resolvedModel, resp.StatusCode, tokensIn, tokensOut, qCostStream.CachedTokens, commit.TTFT().Milliseconds(), true, false, "")
+					if resp.StatusCode == 200 {
+						p.maybeMirrorShadow(req, resolvedModel, time.Since(start).Milliseconds(), tokensIn, tokensOut)
+					}
 
 					if comboName != "" && resp.StatusCode == 200 {
 						p.cmb.RecordSuccess(comboName)
@@ -1825,6 +1837,9 @@ retryPass:
 			w.Write(b)
 			p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostNonStream)
 			p.emitGenAISpan(r, start, conn.Name, model, candidateModel, resp.StatusCode, tokensIn, tokensOut, qCostNonStream.CachedTokens, 0, false, false, "")
+			if resp.StatusCode == 200 {
+				p.maybeMirrorShadow(req, candidateModel, time.Since(start).Milliseconds(), tokensIn, tokensOut)
+			}
 
 			if comboName != "" && resp.StatusCode == 200 {
 				p.cmb.RecordSuccess(comboName)

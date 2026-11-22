@@ -311,6 +311,21 @@ func (d *DB) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_response_cache_expires ON response_cache(expires_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_audit_events_created ON audit_events(created_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_webhook_deliveries_wh ON webhook_deliveries(webhook_id, created_at)`,
+		`CREATE TABLE IF NOT EXISTS shadow_comparisons (
+			id TEXT PRIMARY KEY,
+			primary_model TEXT NOT NULL,
+			shadow_model TEXT NOT NULL,
+			primary_latency_ms INTEGER DEFAULT 0,
+			shadow_latency_ms INTEGER DEFAULT 0,
+			primary_tokens INTEGER DEFAULT 0,
+			shadow_tokens INTEGER DEFAULT 0,
+			primary_cost_usd REAL DEFAULT 0,
+			shadow_cost_usd REAL DEFAULT 0,
+			shadow_status INTEGER DEFAULT 0,
+			shadow_error TEXT DEFAULT '',
+			created_at TEXT DEFAULT (datetime('now', 'localtime'))
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_shadow_comparisons_created ON shadow_comparisons(created_at)`,
 	}
 
 	for _, m := range migrations {

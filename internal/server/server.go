@@ -532,6 +532,10 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/savings/summary", s.handleSavingsSummary)
 	s.mux.HandleFunc("GET /api/savings/history", s.handleSavingsHistory)
 
+	// Shadow Traffic / A-B Comparison API
+	s.mux.HandleFunc("GET /api/shadow/comparisons", s.handleShadowComparisons)
+	s.mux.HandleFunc("GET /api/shadow/summary", s.handleShadowSummary)
+
 	// Translator API
 	s.mux.HandleFunc("POST /api/translate", s.handleTranslate)
 	s.mux.HandleFunc("GET /api/translate/formats", s.handleTranslateFormats)
