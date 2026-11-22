@@ -8,27 +8,25 @@ import (
 	"github.com/sanhaji182/lintasan-go/internal/translator"
 )
 
-// handleMCPTools returns list of registered MCP tools
+// handleMCPTools returns the live list of tools registered on s.mcpServer.
 func (s *Server) handleMCPTools(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
+	if s.mcpServer == nil {
+		json.NewEncoder(w).Encode(map[string]any{"tools": []any{}, "total": 0})
+		return
+	}
+	registered := s.mcpServer.RegisteredTools()
+	tools := make([]map[string]any, 0, len(registered))
+	for _, t := range registered {
+		tools = append(tools, map[string]any{
+			"name":        t.Name,
+			"description": t.Description,
+			"inputSchema": t.InputSchema,
+		})
+	}
 	json.NewEncoder(w).Encode(map[string]any{
-		"tools": []map[string]any{
-			{"name": "lintasan.health", "description": "Check server health"},
-			{"name": "lintasan.models", "description": "List available models"},
-			{"name": "lintasan.providers", "description": "List configured providers"},
-			{"name": "lintasan.stats", "description": "Get usage statistics"},
-			{"name": "lintasan.compress", "description": "Compress text"},
-			{"name": "lintasan.memory.store", "description": "Store memory"},
-			{"name": "lintasan.memory.search", "description": "Search memory"},
-			{"name": "lintasan.memory.delete", "description": "Delete memory"},
-			{"name": "lintasan.guardrails.check", "description": "Check for PII/injection"},
-			{"name": "lintasan.health.providers", "description": "Check provider health"},
-			{"name": "lintasan.discover", "description": "Discover free providers"},
-			{"name": "lintasan.routing", "description": "Get routing config"},
-			{"name": "lintasan.savings", "description": "Get cost savings"},
-			{"name": "lintasan.tools", "description": "List all tools"},
-		},
-		"total": 14,
+		"tools": tools,
+		"total": len(tools),
 	})
 }
 

@@ -260,3 +260,14 @@ func Check(content string, config GuardConfig) []Violation {
 	}
 	return violations
 }
+
+// RedactPII replaces detected PII spans (emails, phones, SSNs, cards, API keys)
+// with bracketed placeholders like [REDACTED:EMAIL].
+func RedactPII(content string) string {
+	out := content
+	for _, p := range piiPatterns {
+		placeholder := "[REDACTED:" + strings.ToUpper(p.label) + "]"
+		out = p.regex.ReplaceAllString(out, placeholder)
+	}
+	return out
+}

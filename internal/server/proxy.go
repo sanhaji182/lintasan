@@ -29,6 +29,7 @@ import (
 	"github.com/sanhaji182/lintasan-go/internal/cost"
 	"github.com/sanhaji182/lintasan-go/internal/db"
 	"github.com/sanhaji182/lintasan-go/internal/fallback"
+	"github.com/sanhaji182/lintasan-go/internal/guard"
 	"github.com/sanhaji182/lintasan-go/internal/lb"
 	"github.com/sanhaji182/lintasan-go/internal/memory"
 	"github.com/sanhaji182/lintasan-go/internal/metrics"
@@ -544,6 +545,56 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 	if p.rl != nil {
 		if !p.applyRateLimit(w, r) {
 			return
+		}
+	}
+
+	// Input Guardrails (opt-in via settings.guardrails_enabled="true").
+	// Modes: "shadow" (default, flag header only), "block" (400 rejection),
+	// "redact" (replace PII spans in user messages before forwarding upstream).
+	if !directMode && p.getSetting("guardrails_enabled", "false") == "true" {
+		mode := strings.ToLower(strings.TrimSpace(p.getSetting("guardrails_mode", "shadow")))
+		gCfg := guard.DefaultGuardConfig()
+		var allViolations []guard.Violation
+		for i, rawMsg := range messages {
+			m, ok := rawMsg.(map[string]any)
+			if !ok {
+				continue
+			}
+			role, _ := m["role"].(string)
+			content, isStr := m["content"].(string)
+			if !isStr || content == "" || role == "assistant" {
+				continue
+			}
+			vs := guard.Check(content, gCfg)
+			if len(vs) > 0 {
+				allViolations = append(allViolations, vs...)
+				if mode == "redact" {
+					m["content"] = guard.RedactPII(content)
+					messages[i] = m
+				}
+			}
+		}
+		if len(allViolations) > 0 {
+			w.Header().Set("X-Lintasan-Guardrail", "flagged")
+			if mode == "block" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]any{
+						"message":    "request blocked by guardrails",
+						"type":       "guardrail_blocked",
+						"violations": allViolations,
+					},
+				})
+				return
+			}
+			if mode == "redact" {
+				req["messages"] = messages
+				if updated, merr := json.Marshal(req); merr == nil {
+					body = updated
+				}
+				w.Header().Set("X-Lintasan-Guardrail", "redacted")
+			}
 		}
 	}
 
@@ -1915,7 +1966,7 @@ func (p *ProxyHandler) doUpstream(r *http.Request, conn *Connection, body []byte
 		authHeader = "Authorization"
 	}
 	authPrefix := conn.AuthPrefix
-	if authPrefix == "" {
+	if authPrefix == "" && strings.EqualFold(authHeader, "Authorization") {
 		authPrefix = "Bearer "
 	}
 	if conn.APIKey != "" {
@@ -2258,8 +2309,14 @@ func translateCCAlphaToOpenAI(raw []byte) []byte {
 	content := strings.TrimSpace(contentText.String())
 	reasoning := strings.TrimSpace(reasoningText.String())
 
-	if content == "" && reasoning == "" && finishReason == "" {
+	if content == "" && reasoning == "" && finishReason == "" && len(toolCalls) == 0 {
 		return raw
+	}
+	if finishReason == "tool-calls" {
+		finishReason = "tool_calls"
+	}
+	if finishReason == "" && len(toolCalls) > 0 {
+		finishReason = "tool_calls"
 	}
 
 	if modelUsed == "" {
@@ -2333,6 +2390,7 @@ func (p *ProxyHandler) pipeCCAlphaStreamToOpenAI(body io.Reader, w http.Response
 	reqID := "chatcmpl-" + uuid.New().String()[:12]
 	created := time.Now().Unix()
 	tokensOut := 0
+	toolCallIdx := 0
 
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
@@ -2391,11 +2449,12 @@ func (p *ProxyHandler) pipeCCAlphaStreamToOpenAI(body io.Reader, w http.Response
 					"choices": []map[string]any{
 						{
 							"index":         0,
-							"delta":         map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": id, "type": "function", "function": map[string]any{"name": name, "arguments": string(argBytes)}}}},
+							"delta":         map[string]any{"tool_calls": []any{map[string]any{"index": toolCallIdx, "id": id, "type": "function", "function": map[string]any{"name": name, "arguments": string(argBytes)}}}},
 							"finish_reason": nil,
 						},
 					},
 				}
+				toolCallIdx++
 				if chunkBytes, err := json.Marshal(chunk); err == nil {
 					w.Write([]byte("data: "))
 					w.Write(chunkBytes)
@@ -2433,7 +2492,11 @@ func (p *ProxyHandler) pipeCCAlphaStreamToOpenAI(body io.Reader, w http.Response
 		case "finish", "finish-step":
 			fr := "stop"
 			if rfr, ok := event["finishReason"].(string); ok && rfr != "" {
-				fr = rfr
+				if rfr == "tool-calls" {
+					fr = "tool_calls"
+				} else {
+					fr = rfr
+				}
 			}
 			chunk := map[string]any{
 				"id":      reqID,

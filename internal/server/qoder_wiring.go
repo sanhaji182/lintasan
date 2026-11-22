@@ -242,7 +242,7 @@ func (p *ProxyHandler) streamQoderToOpenAICost(ctx context.Context, streamBody i
 		return commit.DeferFrame(w, flusher, frame)
 	}
 
-	outcome, err := qoder.ConsumeStream(ctx, body, model, func(d qoder.StreamDelta) error {
+	outcome, err := qoder.ConsumeStreamWithIdleTimeout(ctx, body, model, p.qoderFirstByteTimeout(), p.qoderIdleTimeout(), func(d qoder.StreamDelta) error {
 		delta := map[string]any{}
 		if d.Role != "" {
 			delta["role"] = d.Role
@@ -318,7 +318,11 @@ func (p *ProxyHandler) streamQoderToOpenAICost(ctx context.Context, streamBody i
 	if err := writeFrame([]byte("data: "+string(raw)+"\n\ndata: [DONE]\n\n"), true); err != nil {
 		return streamBuffer, chunks, qoderCostSample(outcome), err
 	}
-	return streamBuffer, chunks, qoderCostSample(outcome), nil
+	outTokens := chunks
+	if outcome.OutputTokens > 0 {
+		outTokens = outcome.OutputTokens
+	}
+	return streamBuffer, outTokens, qoderCostSample(outcome), nil
 }
 
 // qoderCostSample converts a stream outcome into a loggable charge.
@@ -466,19 +470,62 @@ func (p *ProxyHandler) qoderNonStreamResponseCost(ctx context.Context, streamBod
 	defer cancel()
 
 	var content, reasoning strings.Builder
-	var toolCalls []any
+	// Merge partial streaming tool_call deltas by index so non-stream callers
+	// receive complete, valid OpenAI tool_calls rather than raw delta fragments.
+	toolCallOrder := []int{}
+	toolCallsByIdx := map[int]map[string]any{}
 	body := io.Reader(streamBody)
 
 	outcome, err := qoder.ConsumeStreamWithIdleTimeout(ctx, body, model, p.qoderFirstByteTimeout(), p.qoderIdleTimeout(), func(d qoder.StreamDelta) error {
 		content.WriteString(d.Content)
 		reasoning.WriteString(d.Reasoning)
-		if len(d.ToolCalls) > 0 {
-			toolCalls = append(toolCalls, d.ToolCalls...)
+		for _, rawTC := range d.ToolCalls {
+			tc, ok := rawTC.(map[string]any)
+			if !ok {
+				continue
+			}
+			idx := 0
+			switch v := tc["index"].(type) {
+			case float64:
+				idx = int(v)
+			case int:
+				idx = v
+			}
+			existing, exists := toolCallsByIdx[idx]
+			if !exists {
+				existing = map[string]any{
+					"id":       "",
+					"type":     "function",
+					"function": map[string]any{"name": "", "arguments": ""},
+				}
+				toolCallsByIdx[idx] = existing
+				toolCallOrder = append(toolCallOrder, idx)
+			}
+			if id, ok := tc["id"].(string); ok && id != "" {
+				existing["id"] = id
+			}
+			if typ, ok := tc["type"].(string); ok && typ != "" {
+				existing["type"] = typ
+			}
+			if fn, ok := tc["function"].(map[string]any); ok {
+				efn := existing["function"].(map[string]any)
+				if name, ok := fn["name"].(string); ok && name != "" {
+					efn["name"] = efn["name"].(string) + name
+				}
+				if args, ok := fn["arguments"].(string); ok && args != "" {
+					efn["arguments"] = efn["arguments"].(string) + args
+				}
+			}
 		}
 		return nil
 	})
 	if err != nil {
 		return nil, qoderCostSample(outcome), err
+	}
+
+	toolCalls := make([]any, 0, len(toolCallOrder))
+	for _, idx := range toolCallOrder {
+		toolCalls = append(toolCalls, toolCallsByIdx[idx])
 	}
 
 	finish := "stop"

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/sanhaji182/lintasan-go/internal/auth"
+	"github.com/sanhaji182/lintasan-go/internal/cache"
 	"github.com/sanhaji182/lintasan-go/internal/config"
 	"github.com/sanhaji182/lintasan-go/internal/conversation"
 	"github.com/sanhaji182/lintasan-go/internal/db"
@@ -296,8 +297,11 @@ func New(cfg *config.Config, database *db.DB) *Server {
 	s.webSearch = websearch.New(serpKey)
 
 	// Wire MCP server with all tools
-	s.mcpServer = mcp.NewServer("lintasan", "2.2.0")
+	s.mcpServer = mcp.NewServer("lintasan", version.Version)
 	mcp.RegisterAllTools(s.mcpServer, database.Conn())
+
+	// Sync any dashboard-configured webhooks into the SQL table read by proxy.wm.
+	s.syncAllWebhooksToSQL()
 
 	// Wire MITM proxy ONLY when explicitly enabled. Default is disabled.
 	// When enabled, generate a random per-boot bypass secret — there is no
@@ -352,6 +356,10 @@ func (s *Server) Start() error {
 	sigCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// Periodic background maintenance: expire stale caches, retry pending
+	// webhooks, and prune old request_logs beyond log_retention_days (default 30).
+	go s.runMaintenanceLoop(sigCtx)
+
 	errCh := make(chan error, 1)
 	go func() {
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
@@ -381,6 +389,42 @@ func (s *Server) Start() error {
 			s.proxy.rl.Shutdown()
 		}
 		return <-errCh
+	}
+}
+
+// runMaintenanceLoop runs hourly DB/cache retention cleanup and retries pending
+// webhook deliveries until ctx is cancelled during graceful shutdown.
+func (s *Server) runMaintenanceLoop(ctx context.Context) {
+	ticker := time.NewTicker(1 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if s.db == nil {
+				continue
+			}
+			conn := s.db.Conn()
+			_, _ = cache.ClearExpiredExact(conn)
+			_, _ = cache.ClearExpiredStream(conn)
+			_, _ = cache.ClearExpiredSemantic(conn)
+			if s.proxy != nil && s.proxy.wm != nil {
+				s.proxy.wm.RetryPending()
+			}
+			retentionDays := 30
+			if v, err := s.db.GetSetting("log_retention_days"); err == nil && strings.TrimSpace(v) != "" {
+				var parsed int
+				if _, serr := fmt.Sscanf(strings.TrimSpace(v), "%d", &parsed); serr == nil && parsed >= 0 {
+					retentionDays = parsed
+				}
+			}
+			if retentionDays > 0 {
+				cutoff := fmt.Sprintf("-%d days", retentionDays)
+				_, _ = conn.Exec("DELETE FROM request_logs WHERE created_at < datetime('now', 'localtime', ?)", cutoff)
+				_, _ = conn.Exec("DELETE FROM webhook_deliveries WHERE created_at < datetime('now', 'localtime', ?)", cutoff)
+			}
+		}
 	}
 }
 

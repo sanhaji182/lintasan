@@ -20,6 +20,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/sanhaji182/lintasan-go/internal/netutil"
+	"github.com/sanhaji182/lintasan-go/internal/webhook"
 )
 
 func (s *Server) getJSONSetting(key string, fallback any) any {
@@ -660,11 +661,68 @@ func (s *Server) handleWebhooksAction(w http.ResponseWriter, r *http.Request) {
 		arr = append(arr, in)
 		data["webhooks"] = arr
 		s.setJSONSetting("webhooks", data)
+		s.syncWebhookToSQL(in)
 		s.audit("webhook.create", "dashboard", fmt.Sprint(in["id"]), map[string]any{"url": in["url"]})
 		writeData(w, in)
 		return
 	}
 	writeJSON(w, map[string]any{"status": "ok"})
+}
+
+// syncWebhookToSQL reconciles dashboard settings["webhooks"] entries with the
+// SQL webhooks table that s.proxy.wm reads on proxy request events.
+func (s *Server) syncWebhookToSQL(wh map[string]any) {
+	if s.proxy == nil || s.proxy.wm == nil || wh == nil {
+		return
+	}
+	id := fmt.Sprint(wh["id"])
+	endpoint, _ := wh["url"].(string)
+	if id == "" || endpoint == "" {
+		return
+	}
+	secret, _ := wh["secret"].(string)
+	active := wh["active"] != false
+	events := "request.success,request.error"
+	switch ev := wh["events"].(type) {
+	case string:
+		if strings.TrimSpace(ev) != "" {
+			events = ev
+		}
+	case []any:
+		parts := make([]string, 0, len(ev))
+		for _, e := range ev {
+			if str := strings.TrimSpace(fmt.Sprint(e)); str != "" {
+				parts = append(parts, str)
+			}
+		}
+		if len(parts) > 0 {
+			events = strings.Join(parts, ",")
+		}
+	}
+	_ = s.proxy.wm.Register(webhook.Webhook{
+		ID:       id,
+		Endpoint: endpoint,
+		Secret:   secret,
+		Events:   events,
+		Active:   active,
+	})
+}
+
+func (s *Server) deleteWebhookFromSQL(id string) {
+	if s.db == nil || id == "" {
+		return
+	}
+	_, _ = s.db.Conn().Exec("DELETE FROM webhooks WHERE id = ?", id)
+}
+
+func (s *Server) syncAllWebhooksToSQL() {
+	data, _ := s.getJSONSetting("webhooks", map[string]any{"webhooks": []any{}}).(map[string]any)
+	arr, _ := data["webhooks"].([]any)
+	for _, item := range arr {
+		if m, ok := item.(map[string]any); ok {
+			s.syncWebhookToSQL(m)
+		}
+	}
 }
 
 var webhookSafeHTTPClient = netutil.NewSafeHTTPClient(10 * time.Second)

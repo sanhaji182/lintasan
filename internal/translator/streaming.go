@@ -98,7 +98,10 @@ func translateAnthropicStreamLine(line string, dst Format) string {
 	if deltaType == "text_delta" {
 		content, _ = delta["text"].(string)
 	} else if deltaType == "input_json_delta" {
-		content, _ = delta["partial"].(string)
+		content, _ = delta["partial_json"].(string)
+		if content == "" {
+			content, _ = delta["partial"].(string)
+		}
 	}
 
 	if content == "" {

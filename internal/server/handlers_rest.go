@@ -128,12 +128,14 @@ func (s *Server) handleWebhookPatch(w http.ResponseWriter, r *http.Request) {
 	data := s.webhooksData()
 	arr := asSlice(data["webhooks"])
 	found := false
+	var updated map[string]any
 	for _, item := range arr {
 		m := asMap(item)
 		if fmt.Sprint(m["id"]) == id {
 			for k, v := range in {
 				m[k] = v
 			}
+			updated = m
 			found = true
 		}
 	}
@@ -143,6 +145,7 @@ func (s *Server) handleWebhookPatch(w http.ResponseWriter, r *http.Request) {
 	}
 	data["webhooks"] = arr
 	s.setJSONSetting("webhooks", data)
+	s.syncWebhookToSQL(updated)
 	s.audit("webhook.update", "dashboard", id, in)
 	writeJSON(w, map[string]any{"id": id, "status": "updated"})
 }
@@ -166,6 +169,7 @@ func (s *Server) handleWebhookDelete(w http.ResponseWriter, r *http.Request) {
 	}
 	data["webhooks"] = out
 	s.setJSONSetting("webhooks", data)
+	s.deleteWebhookFromSQL(id)
 	s.audit("webhook.delete", "dashboard", id, nil)
 	writeJSON(w, map[string]any{"id": id, "status": "deleted"})
 }

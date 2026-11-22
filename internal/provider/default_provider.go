@@ -63,7 +63,7 @@ func (d *DefaultProvider) Prepare(ctx context.Context, req *Request, conn *ConnC
 		authHeader = "Authorization"
 	}
 	authPrefix := conn.AuthPrefix
-	if authPrefix == "" {
+	if authPrefix == "" && strings.EqualFold(authHeader, "Authorization") {
 		authPrefix = "Bearer "
 	}
 	if conn.APIKey != "" {

@@ -174,10 +174,10 @@ func TestDefaultProviderPrepareOpenAIShape(t *testing.T) {
 }
 
 func TestDefaultProviderPrepareFaithfulToLiveRouter(t *testing.T) {
-	// The live router (proxy.go:981-987) and the connection-insert path
-	// (handlers.go:205-206) BOTH treat an empty AuthPrefix as "Bearer ". The
-	// current system has no representation for "no prefix", so the provider
-	// mirrors that EXACTLY -- faithfulness, not a behavior change.
+	// Both the live router (proxy.go) and DefaultProvider now only default empty
+	// AuthPrefix to "Bearer " when AuthHeader is "Authorization". Non-Authorization
+	// headers like Anthropic's "X-Api-Key" or Gemini's "x-goog-api-key" must NOT
+	// receive an invalid "Bearer " prefix.
 	d := NewDefaultProvider("custom")
 	conn := &ConnConfig{
 		BaseURL:    "https://api.example.com",
@@ -194,8 +194,21 @@ func TestDefaultProviderPrepareFaithfulToLiveRouter(t *testing.T) {
 	if up.URL != "https://api.example.com/openai/v1/chat/completions" {
 		t.Fatalf("override chatPath not honored: %s", up.URL)
 	}
-	if got := up.Header.Get("X-Api-Key"); got != "Bearer k" {
-		t.Fatalf("expected live-faithful 'Bearer k' on custom header, got %q", got)
+	if got := up.Header.Get("X-Api-Key"); got != "k" {
+		t.Fatalf("expected raw 'k' on custom X-Api-Key header, got %q", got)
+	}
+
+	// Default Authorization header still gets "Bearer " when AuthPrefix is empty.
+	connAuth := &ConnConfig{
+		BaseURL: "https://api.example.com",
+		APIKey:  "k",
+	}
+	upAuth, err := d.Prepare(context.Background(), req, connAuth)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := upAuth.Header.Get("Authorization"); got != "Bearer k" {
+		t.Fatalf("expected 'Bearer k' on default Authorization header, got %q", got)
 	}
 }
 

@@ -20,6 +20,7 @@ import (
 	"github.com/sanhaji182/lintasan-go/internal/discover"
 	"github.com/sanhaji182/lintasan-go/internal/errfmt"
 	"github.com/sanhaji182/lintasan-go/internal/netutil"
+	"github.com/sanhaji182/lintasan-go/internal/optimizer"
 	"github.com/sanhaji182/lintasan-go/internal/provider"
 )
 
@@ -1557,19 +1558,42 @@ func (s *Server) handlePromptRouting(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]any{"recommended_model": firstModel, "reason": "combo engine match", "input": in})
 }
 func (s *Server) handlePromptOptimizer(w http.ResponseWriter, r *http.Request) {
-	// Route to the actual optimizer engine when available. The optimizer
-	// package provides lossless message trimming (redundant system context,
-	// duplicate tool calls). When unavailable, return the prompt as-is.
 	var in map[string]string
-	json.NewDecoder(r.Body).Decode(&in)
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
 	prompt := in["prompt"]
 	if prompt == "" {
 		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": "prompt is required"})
 		return
 	}
-	// When the actual optimizer is wired, call it here. For now, return
-	// the prompt unmodified — no placeholder data.
-	writeJSON(w, map[string]any{"optimized_prompt": prompt, "changes": []string{}})
+	role := in["role"]
+	if role == "" {
+		role = "system"
+	}
+	optMsgs, savedTokens := optimizer.OptimizeMessages([]any{
+		map[string]any{"role": role, "content": prompt},
+	})
+	optimized := prompt
+	if len(optMsgs) > 0 {
+		if m, ok := optMsgs[0].(map[string]any); ok {
+			if c, ok := m["content"].(string); ok {
+				optimized = c
+			}
+		}
+	}
+	changes := []string{}
+	if optimized != prompt {
+		changes = append(changes, "trimmed redundant filler phrases and whitespace")
+	}
+	writeJSON(w, map[string]any{
+		"optimized_prompt": optimized,
+		"tokens_saved":     savedTokens,
+		"original_length":  len(prompt),
+		"optimized_length": len(optimized),
+		"changes":          changes,
+	})
 }
 func (s *Server) handleExport(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sanhaji182/lintasan-go/internal/guard"
+	"github.com/sanhaji182/lintasan-go/internal/optimizer"
 	"github.com/sanhaji182/lintasan-go/internal/version"
 )
 
@@ -172,19 +174,29 @@ func RegisterAllTools(s *Server, db *sql.DB) {
 		}
 
 		original := len(text)
-		compressed := original
-		if original > 100 {
-			compressed = original * 40 / 100
-		} else {
-			compressed = original * 80 / 100
+		msgs := []any{map[string]any{"role": "system", "content": text}}
+		optMsgs, savedTokens := optimizer.OptimizeMessages(msgs)
+		compressedText := text
+		if len(optMsgs) > 0 {
+			if m, ok := optMsgs[0].(map[string]any); ok {
+				if c, ok := m["content"].(string); ok {
+					compressedText = c
+				}
+			}
+		}
+		compressed := len(compressedText)
+		savingsPct := 0.0
+		if original > 0 && compressed < original {
+			savingsPct = float64(original-compressed) / float64(original) * 100
 		}
 
 		return map[string]any{
 			"original_length":   original,
 			"compressed_length": compressed,
-			"savings":           fmt.Sprintf("%.1f%%", float64(original-compressed)/float64(original)*100),
-			"compressed_text":   text[:min(compressed, len(text))],
-			"mode":              "rtk",
+			"tokens_saved":      savedTokens,
+			"savings":           fmt.Sprintf("%.1f%%", savingsPct),
+			"compressed_text":   compressedText,
+			"mode":              "optimizer",
 		}, nil
 	})
 
@@ -287,22 +299,29 @@ func RegisterAllTools(s *Server, db *sql.DB) {
 		},
 	}, func(params map[string]any) (any, error) {
 		text, _ := params["text"].(string)
-		flags := []string{}
-		if len(text) > 0 {
-			if contains(text, "@") && contains(text, ".") {
-				flags = append(flags, "possible_email")
-			}
-			if containsDigitSequence(text, 10) {
-				flags = append(flags, "possible_phone")
-			}
-			if contains(text, "DROP TABLE") || contains(text, "DROP DATABASE") ||
-				contains(text, "UNION SELECT") || contains(text, "1=1") {
-				flags = append(flags, "possible_sql_injection")
+		cfg := guard.DefaultGuardConfig()
+		if rawRules, ok := params["rules"].([]any); ok && len(rawRules) > 0 {
+			cfg = guard.GuardConfig{}
+			for _, rr := range rawRules {
+				switch strings.ToLower(fmt.Sprint(rr)) {
+				case "pii":
+					cfg.PIIEnabled = true
+				case "injection":
+					cfg.InjectionEnabled = true
+				case "content", "policy":
+					cfg.ContentEnabled = true
+				}
 			}
 		}
+		violations := guard.Check(text, cfg)
+		flags := make([]string, 0, len(violations))
+		for _, v := range violations {
+			flags = append(flags, string(v.Type)+":"+v.Description)
+		}
 		return map[string]any{
-			"safe":  len(flags) == 0,
-			"flags": flags,
+			"safe":       len(violations) == 0,
+			"flags":      flags,
+			"violations": violations,
 		}, nil
 	})
 

@@ -75,7 +75,11 @@ func GeminiToOpenAIRequest(raw map[string]any) map[string]any {
 	// Generation config
 	if gc, ok := raw["generationConfig"].(map[string]any); ok {
 		copyIfPresent(gc, result, "temperature")
-		copyIfPresent(gc, result, "top_p")
+		if v, ok := gc["topP"]; ok {
+			result["top_p"] = v
+		} else {
+			copyIfPresent(gc, result, "top_p")
+		}
 		if v, ok := gc["maxOutputTokens"]; ok {
 			result["max_tokens"] = v
 		}
@@ -136,7 +140,9 @@ func OpenAIToGeminiRequest(raw map[string]any) map[string]any {
 		genConfig["maxOutputTokens"] = v
 	}
 	copyIfPresent(raw, genConfig, "temperature")
-	copyIfPresent(raw, genConfig, "top_p")
+	if v, ok := raw["top_p"]; ok {
+		genConfig["topP"] = v
+	}
 	if v, ok := raw["top_k"]; ok {
 		genConfig["topK"] = v
 	}

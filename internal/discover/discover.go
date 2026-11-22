@@ -351,7 +351,7 @@ func (d *Discoverer) fetchModelsFromProvider(conn map[string]any) ([]ModelInfo, 
 		authHeader = "Authorization"
 	}
 	authPrefix, _ := conn["auth_prefix"].(string)
-	if authPrefix == "" {
+	if authPrefix == "" && strings.EqualFold(authHeader, "Authorization") {
 		authPrefix = "Bearer "
 	}
 	if oauthProv != "" && d.oauthCredential != nil {
