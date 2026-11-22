@@ -150,6 +150,7 @@ func isAdminOnlyRoute(method, path string) bool {
 		"/api/migrate",
 		"/api/muse",
 		"/api/oauth",
+		"/api/mcp/upstreams",
 	}
 	for _, p := range adminPrefixes {
 		if path == p || strings.HasPrefix(path, p+"/") {
@@ -308,9 +309,10 @@ func New(cfg *config.Config, database *db.DB) *Server {
 	serpKey, _ := database.GetSetting("serpapi_key")
 	s.webSearch = websearch.New(serpKey)
 
-	// Wire MCP server with all tools
+	// Wire MCP server with all local tools + persisted federated upstreams
 	s.mcpServer = mcp.NewServer("lintasan", version.Version)
 	mcp.RegisterAllTools(s.mcpServer, database.Conn())
+	s.hydrateMCPUpstreams()
 
 	// Sync any dashboard-configured webhooks into the SQL table read by proxy.wm.
 	s.syncAllWebhooksToSQL()
@@ -523,10 +525,14 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("DELETE /v1/memory/{key}", s.memHandler.HandleMemoryDelete)
 	s.mux.HandleFunc("GET /v1/memory", s.memHandler.HandleMemoryList)
 
-	// MCP Protocol (JSON-RPC 2.0)
+	// MCP Protocol (JSON-RPC 2.0 + 2025-03-26 Streamable HTTP + Federation)
 	s.mux.HandleFunc("POST /mcp", s.mcpServer.HandleHTTP)
+	s.mux.HandleFunc("DELETE /mcp", s.mcpServer.HandleHTTP)
 	s.mux.HandleFunc("GET /mcp/sse", s.mcpServer.HandleSSE)
 	s.mux.HandleFunc("GET /api/mcp/tools", s.handleMCPTools)
+	s.mux.HandleFunc("GET /api/mcp/upstreams", s.handleMCPUpstreamsList)
+	s.mux.HandleFunc("POST /api/mcp/upstreams", s.handleMCPUpstreamsCreate)
+	s.mux.HandleFunc("DELETE /api/mcp/upstreams/{id}", s.handleMCPUpstreamsDelete)
 
 	// Cost Savings API
 	s.mux.HandleFunc("GET /api/savings/summary", s.handleSavingsSummary)

@@ -4,7 +4,11 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"strings"
 
+	"github.com/google/uuid"
+	"github.com/sanhaji182/lintasan-go/internal/mcp"
+	"github.com/sanhaji182/lintasan-go/internal/netutil"
 	"github.com/sanhaji182/lintasan-go/internal/translator"
 )
 
@@ -28,6 +32,110 @@ func (s *Server) handleMCPTools(w http.ResponseWriter, r *http.Request) {
 		"tools": tools,
 		"total": len(tools),
 	})
+}
+
+// hydrateMCPUpstreams loads persisted federated MCP upstreams from settings on boot.
+func (s *Server) hydrateMCPUpstreams() {
+	if s.mcpServer == nil || s.db == nil {
+		return
+	}
+	raw, err := s.db.GetSetting("mcp_upstreams")
+	if err != nil || strings.TrimSpace(raw) == "" {
+		return
+	}
+	var list []mcp.UpstreamServer
+	if json.Unmarshal([]byte(raw), &list) != nil {
+		return
+	}
+	for _, u := range list {
+		_ = s.mcpServer.Upstreams().Register(u)
+	}
+}
+
+func (s *Server) handleMCPUpstreamsList(w http.ResponseWriter, r *http.Request) {
+	if s.mcpServer == nil {
+		writeData(w, []any{})
+		return
+	}
+	writeData(w, s.mcpServer.Upstreams().List())
+}
+
+func (s *Server) handleMCPUpstreamsCreate(w http.ResponseWriter, r *http.Request) {
+	if s.mcpServer == nil {
+		writeJSONStatus(w, http.StatusServiceUnavailable, map[string]any{"error": "mcp server unavailable"})
+		return
+	}
+	var in mcp.UpstreamServer
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+	if _, err := netutil.ValidatePublicHTTPURL(in.URL); err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": "invalid upstream url: " + err.Error()})
+		return
+	}
+	if strings.TrimSpace(in.ID) == "" {
+		in.ID = uuid.New().String()
+	}
+	if !in.Enabled {
+		in.Enabled = true
+	}
+	if err := s.mcpServer.Upstreams().Register(in); err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+
+	// Persist full list (including auth values) in settings["mcp_upstreams"].
+	var list []mcp.UpstreamServer
+	if raw, err := s.db.GetSetting("mcp_upstreams"); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &list)
+	}
+	replaced := false
+	for i := range list {
+		if list[i].ID == in.ID {
+			list[i] = in
+			replaced = true
+			break
+		}
+	}
+	if !replaced {
+		list = append(list, in)
+	}
+	s.setJSONSetting("mcp_upstreams", list)
+	s.audit("mcp.upstream.upsert", "dashboard", in.ID, map[string]any{"name": in.Name, "url": in.URL})
+
+	if in.AuthValue != "" {
+		in.AuthValue = "***"
+	}
+	writeData(w, in)
+}
+
+func (s *Server) handleMCPUpstreamsDelete(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	if s.mcpServer == nil || id == "" {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": "id is required"})
+		return
+	}
+	removed := s.mcpServer.Upstreams().Remove(id)
+	var list []mcp.UpstreamServer
+	if raw, err := s.db.GetSetting("mcp_upstreams"); err == nil && raw != "" {
+		_ = json.Unmarshal([]byte(raw), &list)
+	}
+	out := make([]mcp.UpstreamServer, 0, len(list))
+	for _, u := range list {
+		if u.ID == id {
+			removed = true
+			continue
+		}
+		out = append(out, u)
+	}
+	if !removed {
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{"error": "upstream not found"})
+		return
+	}
+	s.setJSONSetting("mcp_upstreams", out)
+	s.audit("mcp.upstream.delete", "dashboard", id, nil)
+	writeJSON(w, map[string]any{"id": id, "status": "deleted"})
 }
 
 // handleSavingsSummary returns real cost savings summary from cost_savings and request_logs.

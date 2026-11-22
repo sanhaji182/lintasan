@@ -37,8 +37,18 @@ Branch: `agent/audit-p0-hardening` (worktree `.worktrees/audit-p0-hardening`)
 - **Frontend Polish & Ops (`frontend/*`, `Makefile`, `Dockerfile`):**
   - Fixed `analytics` SSE auth via `api.raw()`, `Toast.svelte` `SvelteSet` + ARIA live region, `Sidebar.svelte` `Cloud` icon + `navigation.ts` double-active & `/dashboard/muse`, `api.ts` `AbortSignal`/204 support, `dashboard/+layout.ts` `403 password_change_required`, landing `/` stale-token behavior, `memory` error UI, `fallback` delete confirmation, `onDestroy` abort cleanup (`chat`/`playground`/`muse`), removed dead `stores/auth.ts` & `StatCard.svelte`, atomic `Makefile deploy` with 5-backup retention pruning, and non-root `Dockerfile` with `HEALTHCHECK`.
 
-## 4. Verification Status & Remaining Host Checks
-- **Verified in sandbox (`CGO_ENABLED=0`):** `go build ./...`, `go vet ./...`, all 29 non-CGO Go packages, plus new unit tests (`internal/netutil`, `internal/circuit`, `internal/mcp`, `internal/server/security_p0_hardening_test.go`, `reliability_p0_test.go`, `usage_extract_test.go`, `virtual_key_test.go`, `internal/provider`).
+## 4. Lintasan-Native Differentiators (Fase 3)
+- **Pure-Go OTLP/HTTP GenAI Span Exporter & TTFT Metrics (`internal/otel`, `internal/metrics/ttft.go`, `stream_commit.go`, `proxy.go`, `server.go`):**
+  - Zero-dependency async batched OTLP/HTTP JSON exporter following `gen_ai.*` semantic conventions with W3C `traceparent` parent-span linking, configured via `OTEL_EXPORTER_OTLP_ENDPOINT` / `settings.otel_otlp_endpoint` (default OFF) and flushed cleanly during graceful shutdown.
+  - Added streaming Time-To-First-Token (`X-Lintasan-TTFT-Ms` header + `lintasan_llm_ttft_seconds` Prometheus histogram).
+- **Async Shadow Traffic / A-B Mirroring & Adaptive SLA Router (`shadow_mirror.go`, `adaptive_router.go`, `internal/db/db.go`):**
+  - Opt-in asynchronous shadow mirroring (`shadow_mirror_enabled`, `shadow_mirror_target_model`, `shadow_mirror_sample_rate`) with bounded 8-worker concurrency, SQLite `shadow_comparisons` persistence, and `GET /api/shadow/comparisons` + `GET /api/shadow/summary`.
+  - Telemetry-backed adaptive candidate ranker (`X-Lintasan-Route-Goal: cheapest|fastest|balanced|reliable`, `X-Lintasan-Max-Latency-Ms`, or `adaptive_routing_enabled="true"`) combining observed EWMA reliability (with 0.50 reliability floor), EWMA latency, and real model pricing.
+- **Federated MCP Gateway & Protocol `2025-03-26` (`internal/mcp/federation.go`, `internal/mcp/server.go`, `handlers_features.go`):**
+  - Added `2025-03-26` protocol negotiation, `DELETE /mcp`, `resources/list`, `prompts/list`, and SSRF-safe remote MCP upstream federation with 60s tool discovery cache, `<upstream>.<tool>` namespacing, per-upstream `allowed_tools` RBAC, and admin-only `GET/POST/DELETE /api/mcp/upstreams`.
+
+## 5. Verification Status & Remaining Host Checks
+- **Verified in sandbox (`CGO_ENABLED=0`):** `go build ./...`, `go vet ./...`, all 30 non-CGO Go packages (including `internal/otel`, `internal/mcp` federation, `internal/metrics` TTFT, `internal/netutil`, `internal/circuit`, `internal/provider`), plus all non-SQLite server & cost unit tests.
 - **Must run on host (with `gcc` + `node`) before merging/deploying:**
   - `CGO_ENABLED=1 go test -race ./...`
   - `cd frontend && npm run check && npx vitest run && npm run build`
