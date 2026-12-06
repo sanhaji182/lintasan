@@ -1551,7 +1551,7 @@ retryPass:
 					// map alone, exactly as before.
 					w.WriteHeader(resp.StatusCode)
 					commit.MarkStatusWritten()
-					streamBuffer, tokensOut = p.pipeCCAlphaStreamToOpenAI(resp.Body, w, flusher, resolvedModel)
+					streamBuffer, tokensOut = p.pipeCCAlphaStreamToOpenAI(resp.Body, w, flusher, resolvedModel, commit)
 					commit.MarkBodyWritten()
 				case p.isAntigravityNative(conn):
 					// Cloud Code SSE (data: {"response": <gemini>}) → OpenAI SSE.
@@ -2432,7 +2432,7 @@ func translateCCAlphaToOpenAI(raw []byte) []byte {
 
 // pipeCCAlphaStreamToOpenAI reads raw line-delimited NDJSON events from CommandCode Alpha
 // and streams them as standard OpenAI SSE chunks (data: {...}\n\n) to the client writer.
-func (p *ProxyHandler) pipeCCAlphaStreamToOpenAI(body io.Reader, w http.ResponseWriter, flusher http.Flusher, model string) ([]byte, int) {
+func (p *ProxyHandler) pipeCCAlphaStreamToOpenAI(body io.Reader, w http.ResponseWriter, flusher http.Flusher, model string, commit *streamCommit) ([]byte, int) {
 	scanner := bufio.NewScanner(body)
 	buf := make([]byte, 64*1024)
 	scanner.Buffer(buf, 256*1024)
@@ -2442,6 +2442,16 @@ func (p *ProxyHandler) pipeCCAlphaStreamToOpenAI(body io.Reader, w http.Response
 	created := time.Now().Unix()
 	tokensOut := 0
 	toolCallIdx := 0
+
+	// firstContent marks the first frame that carries something a client renders.
+	// The 200 for this lane is already on the wire, so the TTFT header cannot be
+	// set; the timestamp still feeds metrics.ObserveTTFT, which would otherwise
+	// report this lane as infinitely fast (count 0) instead of unmeasured.
+	firstContent := func() {
+		if commit != nil {
+			commit.noteFirstContentFrame()
+		}
+	}
 
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
@@ -2458,6 +2468,7 @@ func (p *ProxyHandler) pipeCCAlphaStreamToOpenAI(body io.Reader, w http.Response
 		switch typ {
 		case "text-delta":
 			if t, ok := event["text"].(string); ok && t != "" {
+				firstContent()
 				chunk := map[string]any{
 					"id":      reqID,
 					"object":  "chat.completion.chunk",

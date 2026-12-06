@@ -22,12 +22,15 @@ package server
 // healthy stream must be byte-identical to what the old code emitted.
 
 import (
+	"context"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/sanhaji182/lintasan-go/internal/qoder"
 )
@@ -262,27 +265,49 @@ func TestHandleStreamFailureRetriesWhenNothingWritten(t *testing.T) {
 }
 
 // TestHandleStreamFailureDoesNotRetryUnclassifiedError: retryable-in-principle and
-// still-possible are separate questions. An unclassified failure must not be walked
+// still-possible are separate questions. A failure the taxonomy positively classifies
+// as non-retryable (deadline, client cancel, plan entitlement) must not be walked
 // across the whole pool — the client gets the diagnosis immediately.
+//
+// Note: an UNCLASSIFIED error on the streaming path is, in practice, a transport
+// failure (EOF, TCP reset, stalled read) — the only errors that can reach streamErr
+// there. Those are retried; see reliability_p0_test.go
+// TestClassifyStreamFailure_GenericErrorIsRetryable. The non-retryable cases below
+// use genuinely non-retryable taxonomy entries so both policies stay covered.
 func TestHandleStreamFailureDoesNotRetryUnclassifiedError(t *testing.T) {
 	h := newTestProxyHandler(t)
 	w := newFlushable()
 	closed := false
 
 	retry := h.handleStreamFailure(streamFailure{
-		Err:    errors.New("something unrecognised"),
+		Err:    context.DeadlineExceeded,
 		Commit: &streamCommit{},
 		Body:   closerFunc(func() error { closed = true; return nil }),
 	}, w, w)
 
 	if retry {
-		t.Fatal("an unclassified error must not consume the rest of the pool")
+		t.Fatal("a non-retryable taxonomy error must not consume the rest of the pool")
 	}
 	if !closed {
 		t.Error("the failed attempt's upstream body must still be released")
 	}
 	if !strings.Contains(w.Body.String(), "error") {
 		t.Errorf("client must receive the diagnosis, got %q", w.Body.String())
+	}
+
+	// An unclassified transport error, by contrast, must fail over while nothing has
+	// been committed: that is the whole point of the pre-commit retry window.
+	w2 := newFlushable()
+	retry = h.handleStreamFailure(streamFailure{
+		Err:    errors.New("read tcp: connection reset by peer"),
+		Commit: &streamCommit{},
+		Body:   closerFunc(func() error { return nil }),
+	}, w2, w2)
+	if !retry {
+		t.Fatal("an unclassified transport error before the commit must fail over")
+	}
+	if w2.Body.Len() != 0 {
+		t.Errorf("nothing should be sent while the attempt is still discardable, got %q", w2.Body.String())
 	}
 }
 
@@ -328,12 +353,63 @@ func TestHandleStreamFailureNilErrIsNotAHandledFailure(t *testing.T) {
 // existing classification rather than a second opinion invented here, or the two
 // paths would drift.
 func TestClassifyStreamFailureKeepsQoderTaxonomy(t *testing.T) {
-	// A bare error is not in the retryable taxonomy.
-	retryable, kind, detail := classifyStreamFailure(errors.New("anything"))
-	if retryable {
-		t.Error("an unclassified error must not be retried — that would walk the whole pool")
-	}
+	// Pre-commit failures now fail over across providers, so the taxonomy is the
+	// single source of truth for retryability. A bare error is not in it.
+	_, kind, detail := classifyStreamFailure(errors.New("anything"))
 	if kind == "" || detail == "" {
 		t.Errorf("classification must always produce a kind and a detail, got %q/%q", kind, detail)
+	}
+	// A genuine Qoder typed refusal keeps its upstream taxonomy and is retryable
+	// only when the taxonomy says so.
+	rq, kq, _ := classifyStreamFailure(&qoder.UpstreamError{Status: 429, Code: qoder.QueueErrorCode, Queued: true, RetryAfterSeconds: 7})
+	if kq != "upstream_queue" || !rq {
+		t.Errorf("queued Qoder error must keep upstream_queue/retryable, got %q/%v", kq, rq)
+	}
+	rc, kc, _ := classifyStreamFailure(&qoder.UpstreamError{Status: 402, Code: qoder.CreditLimitCode, Message: "credit limit reached; see pricing"})
+	if kc != "credit_limit" || rc {
+		t.Errorf("credit limit must stay non-retryable credit_limit, got %q/%v", kc, rc)
+	}
+}
+
+// TestTTFTRecordedOnGatedLaneKeepsHeader: a lane that flushes its status BEFORE the
+// first token (CommandCode Alpha) can never set X-Lintasan-TTFT-Ms, but its
+// time-to-first-token is real and must reach the histogram. Regression this pins:
+// the CC lane reported lintasan_llm_ttft_seconds_count == 0 forever, so the metric
+// silently claimed "no data" for the busiest lane.
+func TestTTFTRecordedOnGatedLaneKeepsHeader(t *testing.T) {
+	// Gated lane: status already written, first content frame later.
+	c := &streamCommit{requestStart: time.Now().Add(-250 * time.Millisecond)}
+	c.MarkStatusWritten()
+	w := newFlushable()
+	if err := c.WriteFrame(w, w, []byte("data: {\"choices\":[]}\n\n")); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	if got := w.Header().Get("X-Lintasan-TTFT-Ms"); got != "" {
+		t.Errorf("a lane that already sent its status cannot set the TTFT header, got %q", got)
+	}
+	if d := c.TTFT(); d <= 0 {
+		t.Fatalf("TTFT must be recorded even without the header, got %v", d)
+	}
+
+	// Ungated lane: header is set from the first frame, before headers go out.
+	c2 := &streamCommit{requestStart: time.Now().Add(-250 * time.Millisecond)}
+	w2 := newFlushable()
+	if err := c2.WriteFrame(w2, w2, []byte("data: {\"choices\":[]}\n\n")); err != nil {
+		t.Fatalf("WriteFrame: %v", err)
+	}
+	got := w2.Header().Get("X-Lintasan-TTFT-Ms")
+	if got == "" {
+		t.Fatal("ungated lane must attach X-Lintasan-TTFT-Ms")
+	}
+	if n, err := strconv.ParseInt(got, 10, 64); err != nil || n < 200 {
+		t.Errorf("TTFT header should reflect the ~250ms delay, got %q", got)
+	}
+
+	// Only the first frame counts.
+	before := c2.TTFT()
+	time.Sleep(20 * time.Millisecond)
+	_ = c2.WriteFrame(w2, w2, []byte("data: {\"choices\":[]}\n\n"))
+	if after := c2.TTFT(); after != before {
+		t.Errorf("TTFT must be pinned to the first content frame: %v -> %v", before, after)
 	}
 }

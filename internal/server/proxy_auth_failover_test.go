@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/sanhaji182/lintasan-go/internal/config"
@@ -79,11 +80,44 @@ type authStub struct {
 
 func (a *authStub) handler() http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		a.hits++
+		stubBump(&a.hits)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(a.status)
 		w.Write([]byte(`{"error":{"message":"key rejected"}}`))
 	}
+}
+
+// stubMu guards the hit counters and path logs that test stubs write from
+// HTTP handler goroutines and tests read from the test goroutine. Without it
+// `go test -race` flags the harness itself (the stubs, not the proxy).
+var stubMu sync.Mutex
+
+// stubHits reads a hit counter under stubMu.
+func stubHits(p *int) int {
+	stubMu.Lock()
+	defer stubMu.Unlock()
+	return *p
+}
+
+// stubBump increments a hit counter under stubMu.
+func stubBump(p *int) {
+	stubMu.Lock()
+	*p++
+	stubMu.Unlock()
+}
+
+// stubPaths returns a snapshot of a path log under stubMu.
+func stubPaths(p *[]string) []string {
+	stubMu.Lock()
+	defer stubMu.Unlock()
+	return append([]string(nil), *p...)
+}
+
+// stubRecord logs one request path under stubMu.
+func stubRecord(p *[]string, entry string) {
+	stubMu.Lock()
+	*p = append(*p, entry)
+	stubMu.Unlock()
 }
 
 // okStub answers with a minimal successful chat completion.
@@ -95,9 +129,9 @@ func okStub(hits *int) http.HandlerFunc {
 // apart from a non-chat probe (e.g. a /models health check hitting the stub).
 func okStubLogged(hits *int, paths *[]string) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		*hits++
+		stubBump(hits)
 		if paths != nil {
-			*paths = append(*paths, r.Method+" "+r.URL.Path)
+			stubRecord(paths, r.Method+" "+r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(map[string]any{
@@ -133,7 +167,7 @@ func TestPinnedComboAuthFailureDoesNotWiden(t *testing.T) {
 	if rec.Code == http.StatusOK {
 		t.Fatalf("exact pin widened after auth failure: %s", rec.Body.String())
 	}
-	for _, path := range outsiderPaths {
+	for _, path := range stubPaths(&outsiderPaths) {
 		if strings.Contains(path, "/chat/completions") {
 			t.Fatalf("outsider received exact-pin chat request: %v", outsiderPaths)
 		}
@@ -144,9 +178,9 @@ func TestProviderComboAuthFailureStaysWithinPool(t *testing.T) {
 	var deniedHits, poolHits, outsiderHits int
 	var providerPaths []string
 	providerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		providerPaths = append(providerPaths, r.Header.Get("Authorization")+" "+r.Method+" "+r.URL.Path)
+		stubRecord(&providerPaths, r.Header.Get("Authorization")+" "+r.Method+" "+r.URL.Path)
 		if r.Header.Get("Authorization") == "Bearer key-denied" {
-			deniedHits++
+			stubBump(&deniedHits)
 			w.WriteHeader(http.StatusForbidden)
 			_, _ = w.Write([]byte(`{"error":{"message":"key rejected"}}`))
 			return
@@ -188,11 +222,11 @@ func TestProviderComboAuthFailureStaysWithinPool(t *testing.T) {
 
 	rec := doAuthChatModel(t, h, "provider-combo", false)
 	if rec.Code != http.StatusOK || deniedHits == 0 || poolHits == 0 {
-		t.Fatalf("same-provider fallback failed: status=%d denied=%d poolHits=%d paths=%v body=%s", rec.Code, deniedHits, poolHits, providerPaths, rec.Body.String())
+		t.Fatalf("same-provider fallback failed: status=%d denied=%d poolHits=%d paths=%v body=%s", rec.Code, stubHits(&deniedHits), stubHits(&poolHits), stubPaths(&providerPaths), rec.Body.String())
 	}
-	for _, path := range outsiderPaths {
+	for _, path := range stubPaths(&outsiderPaths) {
 		if strings.Contains(path, "/chat/completions") {
-			t.Fatalf("outsider received provider-combo chat request: %v", outsiderPaths)
+			t.Fatalf("outsider received provider-combo chat request: %v", stubPaths(&outsiderPaths))
 		}
 	}
 }
@@ -202,11 +236,11 @@ func TestProviderComboStreamFailureStaysWithinPool(t *testing.T) {
 	providerServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		if r.Header.Get("Authorization") == "Bearer key-refused" {
-			refusedHits++
+			stubBump(&refusedHits)
 			_, _ = w.Write([]byte(qoderRoleThenRefusal))
 			return
 		}
-		poolHits++
+		stubBump(&poolHits)
 		_, _ = w.Write([]byte(qoderRoleThenContent))
 	}))
 	defer providerServer.Close()
@@ -234,10 +268,10 @@ func TestProviderComboStreamFailureStaysWithinPool(t *testing.T) {
 	}
 
 	rec := doAuthChatModel(t, h, "provider-stream", true)
-	if rec.Code != http.StatusOK || refusedHits == 0 || poolHits == 0 || !strings.Contains(rec.Body.String(), "PONG") {
+	if rec.Code != http.StatusOK || stubHits(&refusedHits) == 0 || stubHits(&poolHits) == 0 || !strings.Contains(rec.Body.String(), "PONG") {
 		t.Fatalf("same-provider stream fallback failed: status=%d refused=%d pool=%d body=%s", rec.Code, refusedHits, poolHits, rec.Body.String())
 	}
-	for _, path := range outsiderPaths {
+	for _, path := range stubPaths(&outsiderPaths) {
 		if strings.Contains(path, "/chat/completions") {
 			t.Fatalf("outsider received stream combo request: %v", outsiderPaths)
 		}
@@ -289,14 +323,14 @@ func TestPinnedComboCircuitOpenDoesNotWidenToConnectionFallback(t *testing.T) {
 	if rec.Code == http.StatusOK {
 		t.Fatalf("exact pin widened through circuit fallback: %s", rec.Body.String())
 	}
-	for _, path := range pinnedPaths {
+	for _, path := range stubPaths(&pinnedPaths) {
 		if strings.Contains(path, "/chat/completions") {
-			t.Fatalf("open exact connection received a chat request: %v", pinnedPaths)
+			t.Fatalf("open exact connection received a chat request: %v", stubPaths(&pinnedPaths))
 		}
 	}
-	for _, path := range outsiderPaths {
+	for _, path := range stubPaths(&outsiderPaths) {
 		if strings.Contains(path, "/chat/completions") {
-			t.Fatalf("outsider received exact-pin circuit fallback request: %v", outsiderPaths)
+			t.Fatalf("outsider received exact-pin circuit fallback request: %v", stubPaths(&outsiderPaths))
 		}
 	}
 }
@@ -326,14 +360,14 @@ func TestProviderComboCircuitOpenDoesNotWidenToConnectionFallback(t *testing.T) 
 	if rec.Code == http.StatusOK {
 		t.Fatalf("provider scope widened through circuit fallback: %s", rec.Body.String())
 	}
-	for _, path := range poolPaths {
+	for _, path := range stubPaths(&poolPaths) {
 		if strings.Contains(path, "/chat/completions") {
-			t.Fatalf("open provider connection received a chat request: %v", poolPaths)
+			t.Fatalf("open provider connection received a chat request: %v", stubPaths(&poolPaths))
 		}
 	}
-	for _, path := range outsiderPaths {
+	for _, path := range stubPaths(&outsiderPaths) {
 		if strings.Contains(path, "/chat/completions") {
-			t.Fatalf("outsider received provider circuit fallback request: %v", outsiderPaths)
+			t.Fatalf("outsider received provider circuit fallback request: %v", stubPaths(&outsiderPaths))
 		}
 	}
 }
@@ -361,10 +395,10 @@ func TestAuthFailureFailsOverToNextCandidate(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, want 200 — the 403 should have failed over, not surfaced\nbody: %s", rec.Code, rec.Body.String())
 	}
-	if denied.hits == 0 {
+	if stubHits(&denied.hits) == 0 {
 		t.Error("denied provider was never tried")
 	}
-	if okHits == 0 {
+	if stubHits(&okHits) == 0 {
 		t.Error("failover target was never tried — the request died at the 403")
 	}
 }
@@ -417,13 +451,13 @@ func TestSuccessDoesNotTriggerFailover(t *testing.T) {
 	// Count only real chat calls — a stub also answers any non-chat probe the
 	// proxy makes (e.g. a /models health check), and those are not retries.
 	chatCalls := 0
-	for _, pth := range paths {
+	for _, pth := range stubPaths(&paths) {
 		if strings.Contains(pth, "/chat/completions") {
 			chatCalls++
 		}
 	}
 	if chatCalls != 1 {
-		t.Errorf("chat completions called %d times, want exactly 1 — a 200 must not retry. paths=%v", chatCalls, paths)
+		t.Errorf("chat completions called %d times, want exactly 1 — a 200 must not retry. paths=%v", chatCalls, stubPaths(&paths))
 	}
 }
 

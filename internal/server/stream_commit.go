@@ -66,6 +66,22 @@ type streamCommit struct {
 	deferred []byte
 }
 
+// noteFirstContentFrame records the first client-visible content frame and reports
+// whether this call was the one that recorded it.
+//
+// Separated from WriteFrame because not every streaming lane writes through the
+// commit gate: CommandCode Alpha flushes its 200 before the first token arrives, so
+// it can never set the X-Lintasan-TTFT-Ms header, but its time-to-first-token is
+// still real and must reach the histogram. Such a lane calls this directly and the
+// header is simply omitted rather than measured late and reported as zero.
+func (c *streamCommit) noteFirstContentFrame() bool {
+	if c == nil || !c.firstTokenAt.IsZero() {
+		return false
+	}
+	c.firstTokenAt = time.Now()
+	return true
+}
+
 // TTFT returns the time-to-first-content-token duration, or 0 if not recorded.
 func (c *streamCommit) TTFT() time.Duration {
 	if c == nil || c.requestStart.IsZero() || c.firstTokenAt.IsZero() {
@@ -119,15 +135,12 @@ func (c *streamCommit) WriteFrame(w http.ResponseWriter, flusher http.Flusher, f
 	}
 	// Record TTFT on the first client-visible frame and attach X-Lintasan-TTFT-Ms
 	// before headers are flushed onto the wire.
-	if c.firstTokenAt.IsZero() {
-		c.firstTokenAt = time.Now()
-		if !c.statusWritten && !c.requestStart.IsZero() {
-			ttftMs := c.firstTokenAt.Sub(c.requestStart).Milliseconds()
-			if ttftMs < 0 {
-				ttftMs = 0
-			}
-			w.Header().Set("X-Lintasan-TTFT-Ms", strconv.FormatInt(ttftMs, 10))
+	if c.noteFirstContentFrame() && !c.statusWritten && !c.requestStart.IsZero() {
+		ttftMs := c.firstTokenAt.Sub(c.requestStart).Milliseconds()
+		if ttftMs < 0 {
+			ttftMs = 0
 		}
+		w.Header().Set("X-Lintasan-TTFT-Ms", strconv.FormatInt(ttftMs, 10))
 	}
 	// A caller that reaches here without having flushed headers (a provider emitting
 	// a frame before any explicit status) still needs a status on the wire.

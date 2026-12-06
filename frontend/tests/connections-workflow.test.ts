@@ -97,7 +97,8 @@ describe('Connections compact workflow', () => {
     expect(screen.getByRole('button', { name: 'Sync Models' })).not.toBeNull();
     expect(screen.getByRole('button', { name: 'View Models' })).not.toBeNull();
     expect(screen.getByRole('button', { name: 'Edit Pool' })).not.toBeNull();
-    expect(screen.getByRole('button', { name: 'Copy Full Key' })).not.toBeNull();
+    // P0 anti-exfiltration: masked keys must never expose a "Copy Full Key" action.
+    expect(screen.queryByRole('button', { name: 'Copy Full Key' })).toBeNull();
     expect(screen.getByRole('button', { name: 'Delete' })).not.toBeNull();
 
     await fireEvent.click(screen.getAllByRole('button', { name: 'Group actions' })[0]);

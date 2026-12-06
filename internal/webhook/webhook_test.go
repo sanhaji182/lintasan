@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -265,10 +266,14 @@ func TestRetryWithMockServer(t *testing.T) {
 	db := setupTestDB(t)
 	defer db.Close()
 
+	var mu sync.Mutex
 	attempts := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		attempts++
-		if attempts < 3 {
+		n := attempts
+		mu.Unlock()
+		if n < 3 {
 			w.WriteHeader(500)
 		} else {
 			w.WriteHeader(200)
@@ -294,8 +299,11 @@ func TestRetryWithMockServer(t *testing.T) {
 	// Wait for retries to complete
 	time.Sleep(2 * time.Second)
 
-	if attempts < 3 {
-		t.Errorf("expected at least 3 attempts, got %d", attempts)
+	mu.Lock()
+	got := attempts
+	mu.Unlock()
+	if got < 3 {
+		t.Errorf("expected at least 3 attempts, got %d", got)
 	}
 }
 
@@ -304,8 +312,11 @@ func TestRetryExceedsMaxRetries(t *testing.T) {
 	defer db.Close()
 
 	attempts := 0
+	var mu sync.Mutex
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
 		attempts++
+		mu.Unlock()
 		w.WriteHeader(500)
 	}))
 	defer server.Close()
@@ -328,8 +339,11 @@ func TestRetryExceedsMaxRetries(t *testing.T) {
 	time.Sleep(3 * time.Second)
 
 	// With maxRetries=3, we should see exactly 3 attempts
-	if attempts != 3 {
-		t.Errorf("expected exactly 3 attempts, got %d", attempts)
+	mu.Lock()
+	got := attempts
+	mu.Unlock()
+	if got != 3 {
+		t.Errorf("expected exactly 3 attempts, got %d", got)
 	}
 }
 

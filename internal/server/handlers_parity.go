@@ -701,7 +701,12 @@ func (s *Server) testModelOnce(conn *Connection, modelID string) map[string]any 
 		h = "Authorization"
 	}
 	prefix := conn.AuthPrefix
-	if prefix == "" {
+	// Only the default Authorization header gets an implicit "Bearer ". A custom
+	// header (Anthropic x-api-key, Gemini x-goog-api-key) needs the raw key —
+	// upstreams reject "Bearer sk-…" there, which made the dashboard Test button
+	// report a false auth failure for those connections. Mirrors the live router
+	// and DefaultProvider.Prepare.
+	if prefix == "" && strings.EqualFold(h, "Authorization") {
 		prefix = "Bearer "
 	}
 	key := conn.APIKey
@@ -1793,8 +1798,8 @@ func (s *Server) handleUserResetPassword(w http.ResponseWriter, r *http.Request)
 // handleFaviconProxy fetches favicons from Google server-side and caches them.
 // This avoids browser-level CORS/blocks that prevent direct loading.
 var (
-	faviconCacheMu   sync.RWMutex
-	faviconCache     = map[string][]byte{}
+	faviconCacheMu    sync.RWMutex
+	faviconCache      = map[string][]byte{}
 	faviconHTTPClient = netutil.NewSafeHTTPClient(10 * time.Second)
 )
 

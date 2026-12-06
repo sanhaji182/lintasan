@@ -66,7 +66,7 @@ func TestTranslateCCAlphaToOpenAI_ToolCalls(t *testing.T) {
 func TestPipeCCAlphaStreamToOpenAI_ToolCalls(t *testing.T) {
 	p := &ProxyHandler{}
 	rec := httptest.NewRecorder()
-	_, tokens := p.pipeCCAlphaStreamToOpenAI(bytes.NewBufferString(ccToolCallStream()+"\n"), rec, nil, "core")
+	_, tokens := p.pipeCCAlphaStreamToOpenAI(bytes.NewBufferString(ccToolCallStream()+"\n"), rec, nil, "core", nil)
 
 	if tokens == 0 {
 		t.Errorf("expected tokens > 0")

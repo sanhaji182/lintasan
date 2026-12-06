@@ -526,7 +526,7 @@ func TestBackupExportImportRoundTrip(t *testing.T) {
 func TestWebhookCreate_NoActionField(t *testing.T) {
 	s := newRESTTestServer(t)
 	rec := httptest.NewRecorder()
-	body := map[string]any{"url": "http://127.0.0.1:9/hook", "events": []any{"request.completed"}}
+	body := map[string]any{"url": "https://example.com/hook", "events": []any{"request.completed"}}
 	s.handleWebhooksAction(rec, reqWithPath("POST", "/api/webhooks", body, nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("create webhook: got %d", rec.Code)

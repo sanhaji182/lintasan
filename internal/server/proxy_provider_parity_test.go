@@ -185,15 +185,13 @@ func TestT2_Parity_CustomAuthHeader(t *testing.T) {
 	if legacy.path != sdk.path {
 		t.Errorf("chat_path mismatch: legacy=%q sdk=%q", legacy.path, sdk.path)
 	}
-	// FAITHFUL QUIRK: the live router (proxy.go:986-987) coerces an empty
-	// AuthPrefix to "Bearer " — there is no way to send a truly bare token.
-	// The SDK's DefaultProvider.Prepare reproduces this EXACTLY. Asserting the
-	// quirk (not an idealized behavior) is the whole point of zero-behavior-change:
-	// both paths must emit "Bearer sk-test-key" under a custom auth header too.
-	if got, want := sdk.header.Get("X-Api-Key"), "Bearer sk-test-key"; got != want {
-		t.Errorf("custom auth header value mismatch on SDK path: got %q want %q (the faithful empty-prefix quirk)", got, want)
+	// Empty AuthPrefix must NOT be coerced to "Bearer " for a custom header: an
+	// x-api-key upstream rejects "Bearer sk-..." (it wants the raw key). Both paths
+	// must emit the raw key identically — the old "faithful quirk" was the bug.
+	if got, want := sdk.header.Get("X-Api-Key"), "sk-test-key"; got != want {
+		t.Errorf("custom auth header value mismatch on SDK path: got %q want %q (raw key, no Bearer prefix)", got, want)
 	}
-	if got := legacy.header.Get("X-Api-Key"); got != "Bearer sk-test-key" {
-		t.Errorf("legacy path did not exhibit the documented empty-prefix quirk: %q", got)
+	if got := legacy.header.Get("X-Api-Key"); got != "sk-test-key" {
+		t.Errorf("legacy path must also send the raw key on a custom header, got %q", got)
 	}
 }

@@ -67,7 +67,7 @@ func TestPipeCCAlphaStreamToOpenAI(t *testing.T) {
 {"type":"finish","finishReason":"stop"}
 `)
 	rec := httptest.NewRecorder()
-	buf, tokens := p.pipeCCAlphaStreamToOpenAI(bytes.NewReader(rawStream), rec, nil, "deepseek/deepseek-v4-pro")
+	buf, tokens := p.pipeCCAlphaStreamToOpenAI(bytes.NewReader(rawStream), rec, nil, "deepseek/deepseek-v4-pro", nil)
 
 	if tokens == 0 {
 		t.Errorf("expected tokens > 0, got %d", tokens)

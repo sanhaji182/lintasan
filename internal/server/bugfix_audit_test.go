@@ -368,6 +368,11 @@ func TestHandleAudit_SurvivesEmptyTable(t *testing.T) {
 
 func TestHandleModelsDiscoveredIncludesConnectionIdentity(t *testing.T) {
 	s := newRESTTestServer(t)
+	// FOREIGN KEY is enforced (P0 hardening): discovered_models.connection_id
+	// references connections(id), so the provenance row needs its parent first.
+	if _, err := s.db.Conn().Exec(`INSERT INTO connections (id, name, base_url, api_key, format, is_active, priority) VALUES (?, ?, ?, ?, ?, ?, ?)`, "conn-a", "Conn A", "http://127.0.0.1:1", "k", "openai", 1, 0); err != nil {
+		t.Fatalf("seed connection: %v", err)
+	}
 	_, err := s.db.Conn().Exec(`INSERT INTO discovered_models (id, connection_id, model_id, model_name, owned_by, is_active) VALUES (?, ?, ?, ?, ?, ?)`, "model-row", "conn-a", "shared-model", "Shared", "test", 1)
 	if err != nil {
 		t.Fatalf("seed discovered model: %v", err)
