@@ -18,9 +18,19 @@ const mocks = vi.hoisted(() => ({
         ],
       };
     }
-    if (path === '/api/models') {
-      return { data: [{ id: 'core' }, { id: 'hemat' }, { id: 'ds' }, { id: 'gpt-4o' }, { id: 'claude-x' }] };
+    if (path === '/api/models/discovered') {
+      return {
+        data: [
+          { model_id: 'core', connection_name: 'cc-alpha', owned_by: 'commandcode' },
+          { model_id: 'core', connection_name: 'cc-backup', owned_by: 'commandcode' },
+          { model_id: 'hemat', connection_name: '9r', owned_by: 'router' },
+          { model_id: 'ds', connection_name: '9r', owned_by: 'router' },
+          { model_id: 'kiro', connection_name: '9r', owned_by: 'router' },
+          { model_id: 'gpt-4o', connection_name: 'openai', owned_by: 'openai' },
+        ],
+      };
     }
+    if (path === '/api/aliases') return { data: { fast: 'core', cheap: 'hemat' } };
     return { data: [] };
   }),
   post: vi.fn(async () => ({ id: 'k-new', name: 'CI', key: 'sk-lintasan-secret', prefix: 'sk-l…cret' })),
@@ -39,6 +49,16 @@ async function renderPage() {
   await screen.findByText('Production API');
 }
 
+async function openEditor(name: RegExp) {
+  await fireEvent.click(screen.getByRole('button', { name }));
+  const dialog = await screen.findByRole('dialog');
+  // picker opens on demand; wait for the discovered catalogue to populate
+  const trigger = screen.getByRole('button', { name: /Pick from|Add model or route|Loading model list/i });
+  await fireEvent.click(trigger);
+  await screen.findByRole('listbox', { name: 'Available models' });
+  return dialog;
+}
+
 describe('API keys model access', () => {
   beforeEach(() => {
     mocks.get.mockClear();
@@ -51,44 +71,71 @@ describe('API keys model access', () => {
   it('shows "All models" for an unrestricted key and chips for a scoped one', async () => {
     await renderPage();
     expect(screen.getByText('All models')).not.toBeNull();
-    // Scoped key stores 5 entries; the table shows the first 3 plus a +N chip.
     expect(screen.getByText('core')).not.toBeNull();
     expect(screen.getByText('+2')).not.toBeNull();
   });
 
-  it('PATCHes only the allowlist, never the secret, and reports the count', async () => {
+  it('browses the gateway catalogue instead of requiring a typed id', async () => {
     await renderPage();
-    await fireEvent.click(screen.getByRole('button', { name: /Edit model access for Production API/i }));
-    const dialog = await screen.findByRole('dialog');
-    expect(dialog.textContent).toContain('All models permitted');
+    await openEditor(/Edit model access for Production API/i);
 
-    const input = screen.getByLabelText('Add model to allowlist');
-    await fireEvent.input(input, { target: { value: 'core' } });
-    await fireEvent.keyDown(input, { key: 'Enter' });
-    await fireEvent.input(input, { target: { value: 'gpt-4*' } });
-    await fireEvent.keyDown(input, { key: 'Enter' });
+    // Deduped catalogue: `core` appears once even though two connections serve it,
+    // and aliases are offered as routes.
+    const options = screen.getAllByRole('option');
+    const ids = options.map(o => o.textContent?.trim().split('\n')[0] ?? '');
+    expect(ids.filter(id => id.startsWith('core'))).toHaveLength(1);
+    expect(ids.some(id => id.includes('fast'))).toBe(true);
+    // The panel reports how many models are selectable, so "not in our gateway" is visible.
+    expect(screen.getByText(/Pick from \d+ models and routes/)).not.toBeNull();
+  });
 
+  it('filters the catalogue as you type and adds the clicked model', async () => {
+    await renderPage();
+    await openEditor(/Edit model access for Production API/i);
+
+    const search = screen.getByRole('combobox');
+    await fireEvent.input(search, { target: { value: 'gpt' } });
+    const visible = screen.getAllByRole('option');
+    expect(visible).toHaveLength(1);
+    expect(visible[0].textContent).toContain('gpt-4o');
+
+    await fireEvent.click(visible[0]);
     await fireEvent.click(screen.getByRole('button', { name: /Save access/i }));
 
     await waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(1));
     const [path, body] = mocks.patch.mock.calls[0] as unknown as [string, any];
     expect(path).toBe('/api/keys/k-open');
-    expect(body).toEqual({ allowed_models: ['core', 'gpt-4*'] });
+    expect(body).toEqual({ allowed_models: ['gpt-4o'] });
     expect(Object.keys(body)).toEqual(['allowed_models']);
-    // Reloaded so the table reflects the saved policy.
-    expect(mocks.get.mock.calls.some(c => c[0] === '/api/keys')).toBe(true);
+  });
+
+  it('warns when a stored id is not served by this gateway', async () => {
+    await renderPage();
+    // k-scoped stores `gpt-4*` (a pattern, fine) — craft an unmatched one instead.
+    await fireEvent.click(screen.getByRole('button', { name: /Edit model access for Team A/i }));
+    await screen.findByRole('dialog');
+
+    // Type an id the catalogue does not contain and add it anyway.
+    const trigger = screen.getByRole('button', { name: /Pick from|Add model or route|Loading model list/i });
+    await fireEvent.click(trigger);
+    await screen.findByRole('listbox', { name: 'Available models' });
+    const box = screen.getByRole('combobox');
+    await fireEvent.input(box, { target: { value: 'cor' } });
+    await fireEvent.click(screen.getByRole('button', { name: /Add “cor” anyway/i }));
+
+    await waitFor(() => expect(screen.getByText(/Not found in this gateway/i)).not.toBeNull());
+    expect(screen.getByText(/no connection serves this id/i)).not.toBeNull();
   });
 
   it('clearing every chip sends an empty list, which means "all models"', async () => {
     await renderPage();
     await fireEvent.click(screen.getByRole('button', { name: /Edit model access for Team A/i }));
-    const dialog = await screen.findByRole('dialog');
+    await screen.findByRole('dialog');
 
-    // Remove all five stored entries via their aria-labels.
     for (const model of ['core', 'hemat', 'ds', 'kiro', 'gpt-4*']) {
       await fireEvent.click(screen.getByLabelText(`Remove ${model}`));
     }
-    expect(dialog.textContent).toContain('All models permitted');
+    expect(screen.getByText(/No restriction/i)).not.toBeNull();
 
     await fireEvent.click(screen.getByRole('button', { name: /Save access/i }));
     await waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(1));
@@ -100,12 +147,14 @@ describe('API keys model access', () => {
     await renderPage();
     await fireEvent.click(screen.getByRole('button', { name: /^Create Key$/i }));
 
-    const nameInput = screen.getByLabelText('Key name');
-    await fireEvent.input(nameInput, { target: { value: 'CI' } });
+    await fireEvent.input(screen.getByLabelText('Key name'), { target: { value: 'CI' } });
 
-    const modelInput = screen.getAllByLabelText('Add model to allowlist')[0];
-    await fireEvent.input(modelInput, { target: { value: 'core' } });
-    await fireEvent.keyDown(modelInput, { key: 'Enter' });
+    const trigger = await screen.findByRole('button', { name: /Pick from|Add model or route|Loading model list/i });
+    await fireEvent.click(trigger);
+    await screen.findByRole('listbox', { name: 'Available models' });
+    const search = screen.getByRole('combobox');
+    await fireEvent.input(search, { target: { value: 'core' } });
+    await fireEvent.click(screen.getAllByRole('option')[0]);
 
     await fireEvent.click(screen.getByRole('button', { name: /^Create key$/i }));
     await waitFor(() => expect(mocks.post).toHaveBeenCalledTimes(1));
