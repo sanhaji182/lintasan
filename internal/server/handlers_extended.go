@@ -285,6 +285,17 @@ func (s *Server) handleKeysAction(w http.ResponseWriter, r *http.Request) {
 	action, _ := in["action"].(string)
 	arr := s.getJSONSetting("api_keys", []any{}).([]any)
 	if action == "create" {
+		// A key created with a malformed allowed_models would be unenforceable:
+		// parseVirtualKeyPolicy only reads []any of strings, so a bad shape
+		// silently means "all models permitted". Reject it at the door instead.
+		if raw, present := in["allowed_models"]; present && raw != nil {
+			cleaned, err := normalizeAllowedModels(raw)
+			if err != nil {
+				writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+				return
+			}
+			in["allowed_models"] = cleaned
+		}
 		rawKey := "sk-lintasan-" + strings.ReplaceAll(uuid.New().String(), "-", "")
 		in["id"] = uuid.New().String()
 		in["key"] = rawKey

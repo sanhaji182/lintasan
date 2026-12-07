@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -24,6 +25,7 @@ import (
 func (s *Server) registerRESTRoutes() {
 	// API keys
 	s.mux.HandleFunc("DELETE /api/keys/{id}", s.handleKeyDelete)
+	s.mux.HandleFunc("PATCH /api/keys/{id}", s.handleKeyPatch)
 
 	// Webhooks
 	s.mux.HandleFunc("PATCH /api/webhooks/{id}", s.handleWebhookPatch)
@@ -109,6 +111,112 @@ func (s *Server) handleKeyDelete(w http.ResponseWriter, r *http.Request) {
 	s.setJSONSetting("api_keys", out)
 	s.audit("apikey.delete", "dashboard", id, nil)
 	writeJSON(w, map[string]any{"id": id, "status": "deleted"})
+}
+
+// handleKeyPatch updates an existing dashboard API key's policy WITHOUT
+// reissuing the secret. The plaintext key is only known at creation time (it is
+// stored as key + key_hash), so a policy edit must never regenerate it —
+// reissuing would silently break every client already using the key.
+//
+// Editable: name, allowed_models (null/[] clears = all models permitted),
+// rpm_limit (0 clears), expires_at ("" clears), max_budget_usd (0 clears).
+// Immutable: id, key, key_hash, created_at.
+func (s *Server) handleKeyPatch(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	arr := asSlice(s.getJSONSetting("api_keys", []any{}))
+
+	var in map[string]any
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": "invalid JSON"})
+		return
+	}
+
+	// Validate allowed_models before writing anything: a typo'd shape here would
+	// silently widen or lock a key, and the enforcement path trusts this field.
+	if raw, present := in["allowed_models"]; present && raw != nil {
+		cleaned, err := normalizeAllowedModels(raw)
+		if err != nil {
+			writeJSONStatus(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+			return
+		}
+		in["allowed_models"] = cleaned
+	}
+
+	if raw, present := in["expires_at"]; present {
+		if str, ok := raw.(string); ok && strings.TrimSpace(str) != "" {
+			if _, err := time.Parse(time.RFC3339, strings.TrimSpace(str)); err != nil {
+				writeJSONStatus(w, http.StatusBadRequest, map[string]any{
+					"error": "expires_at must be an RFC3339 timestamp (e.g. 2026-12-31T23:59:59Z)",
+				})
+				return
+			}
+		}
+	}
+
+	editable := []string{"name", "allowed_models", "rpm_limit", "max_budget_usd", "expires_at", "team_id", "is_active"}
+	found := false
+	for _, item := range arr {
+		m := asMap(item)
+		if m == nil || fmt.Sprint(m["id"]) != id {
+			continue
+		}
+		found = true
+		for _, field := range editable {
+			v, present := in[field]
+			if !present {
+				continue
+			}
+			if v == nil {
+				delete(m, field)
+				continue
+			}
+			m[field] = v
+		}
+		break
+	}
+	if !found {
+		writeJSONStatus(w, http.StatusNotFound, map[string]any{"error": "key not found"})
+		return
+	}
+
+	s.setJSONSetting("api_keys", arr)
+	s.audit("apikey.update", "dashboard", id, map[string]any{
+		"fields":          editable,
+		"allowed_models":  in["allowed_models"],
+		"request_present": len(in),
+	})
+	writeJSON(w, map[string]any{"id": id, "status": "updated"})
+}
+
+// normalizeAllowedModels validates and canonicalises an allowed_models payload.
+//
+// The stored list is what proxy.go's enforcement reads, so it must be a clean
+// array of non-empty strings. Duplicates are dropped case-insensitively; order
+// is preserved so the dashboard renders the operator's own ordering.
+func normalizeAllowedModels(raw any) ([]any, error) {
+	list, ok := raw.([]any)
+	if !ok {
+		return nil, fmt.Errorf("allowed_models must be an array of strings")
+	}
+	cleaned := make([]any, 0, len(list))
+	seen := make(map[string]bool, len(list))
+	for _, item := range list {
+		pat, ok := item.(string)
+		if !ok {
+			return nil, fmt.Errorf("allowed_models must be an array of strings")
+		}
+		pat = strings.TrimSpace(pat)
+		if pat == "" {
+			continue
+		}
+		lower := strings.ToLower(pat)
+		if seen[lower] {
+			continue
+		}
+		seen[lower] = true
+		cleaned = append(cleaned, pat)
+	}
+	return cleaned, nil
 }
 
 // ---------------------------------------------------------------- Webhooks
