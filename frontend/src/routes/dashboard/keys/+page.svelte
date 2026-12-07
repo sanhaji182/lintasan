@@ -36,9 +36,13 @@
     if (catalogue.length || catalogLoading) return;
     catalogLoading = true;
     try {
-      const [modelsRes, aliasesRes] = await Promise.all([
+      // Routes the operator can allowlist are aliases AND combos. Combos are the
+      // ones actually in use here (aliases is legitimately empty), so offering
+      // only aliases would hide routes like `cepat` or `coding`.
+      const [modelsRes, aliasesRes, combosRes] = await Promise.all([
         api.get<any>('/api/models/discovered').catch(() => ({ data: [] })),
-        api.get<any>('/api/aliases').catch(() => ({ data: {} }))
+        api.get<any>('/api/aliases').catch(() => ({ data: {} })),
+        api.get<any>('/api/combos').catch(() => ({ data: [] }))
       ]);
       const byId = new Map<string, { sources: Set<string>; count: number }>();
       for (const row of modelsRes.data || []) {
@@ -56,9 +60,13 @@
         count: v.count
       }));
 
-      const raw = aliasesRes?.data ?? {};
-      aliasNames = Array.isArray(raw) ? raw.map((a: any) => a?.name ?? a?.alias ?? '').filter(Boolean)
-        : Object.keys(raw);
+      const rawAliases = aliasesRes?.data ?? {};
+      const aliasList = Array.isArray(rawAliases)
+        ? rawAliases.map((a: any) => a?.name ?? a?.alias ?? '')
+        : Object.keys(rawAliases);
+      const rawCombos = combosRes?.data ?? [];
+      const comboList = (Array.isArray(rawCombos) ? rawCombos : []).map((c: any) => c?.name ?? '');
+      aliasNames = [...new Set([...aliasList, ...comboList].map((x: any) => String(x).trim()).filter(Boolean))];
     } catch {
       catalogue = [];
       aliasNames = [];

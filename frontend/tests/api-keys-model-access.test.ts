@@ -30,7 +30,8 @@ const mocks = vi.hoisted(() => ({
         ],
       };
     }
-    if (path === '/api/aliases') return { data: { fast: 'core', cheap: 'hemat' } };
+    if (path === '/api/aliases') return { data: { fast: 'core' } };
+    if (path === '/api/combos') return { data: [{ name: 'cepat' }, { name: 'coding' }] };
     return { data: [] };
   }),
   post: vi.fn(async () => ({ id: 'k-new', name: 'CI', key: 'sk-lintasan-secret', prefix: 'sk-l…cret' })),
@@ -85,6 +86,8 @@ describe('API keys model access', () => {
     const ids = options.map(o => o.textContent?.trim().split('\n')[0] ?? '');
     expect(ids.filter(id => id.startsWith('core'))).toHaveLength(1);
     expect(ids.some(id => id.includes('fast'))).toBe(true);
+    expect(ids.some(id => id.includes('cepat'))).toBe(true);
+    expect(ids.some(id => id.includes('coding'))).toBe(true);
     // The panel reports how many models are selectable, so "not in our gateway" is visible.
     expect(screen.getByText(/Pick from \d+ models and routes/)).not.toBeNull();
   });
