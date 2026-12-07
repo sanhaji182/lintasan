@@ -189,6 +189,22 @@ func (s *Server) handleModels(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	// A per-key model allowlist must shape the catalogue as well as the request
+	// path. Measured live 2026-12-07: a key restricted to ["core"] still saw all
+	// 2327 advertised models, so clients picked ids that then answered 403 —
+	// the list was telling them to use models they were not permitted to call.
+	// Same policy object the proxy enforces (proxy.go AllowsModel), so discovery
+	// cannot drift from enforcement.
+	if policy := virtualKeyPolicyFromContext(r); policy != nil && len(policy.AllowedModels) > 0 {
+		kept := modelsList[:0]
+		for _, m := range modelsList {
+			if policy.AllowsModel(m.ID) {
+				kept = append(kept, m)
+			}
+		}
+		modelsList = kept
+	}
+
 	if modelsList == nil {
 		modelsList = []Model{}
 	}
