@@ -10,6 +10,7 @@
   ];
   import { onMount, onDestroy } from 'svelte';
   import { api } from '$lib/api';
+  import { formatJakartaTimestamp, utcCutoff } from '$lib/time';
   import Spinner from '$lib/components/Spinner.svelte';
   import EmptyState from '$lib/components/EmptyState.svelte';
   import StatusBadge from '$lib/components/StatusBadge.svelte';
@@ -60,9 +61,10 @@
 
   function sinceValue(): string | null {
     if (dateRange === 'all') return null;
-    const now = Date.now();
     const offsets: Record<string, number> = { '1h': 3600000, '24h': 86400000, '7d': 604800000, '30d': 2592000000 };
-    return new Date(now - (offsets[dateRange] || 0)).toISOString().slice(0, 19);
+    // created_at is stored in UTC, so the cutoff must be UTC too — expressed in
+    // the same "YYYY-MM-DD HH:MM:SS" shape SQLite compares lexicographically.
+    return utcCutoff(offsets[dateRange] || 0);
   }
 
   async function loadLogs(resetPage = false) {
@@ -142,9 +144,9 @@
     URL.revokeObjectURL(url);
   }
   function formatTimestamp(ts: string): string {
-    const normalized = ts.includes('T') ? ts : ts.replace(' ', 'T') + 'Z';
-    const date = new Date(normalized);
-    return Number.isNaN(date.getTime()) ? ts : date.toLocaleString(undefined, { month:'short', day:'numeric', hour:'2-digit', minute:'2-digit', second:'2-digit' });
+    // created_at is UTC; render in Jakarta so every operator sees the same
+    // wall clock regardless of their laptop timezone.
+    return formatJakartaTimestamp(ts);
   }
   function formatLatency(ms: number): string { return ms >= 1000 ? `${(ms/1000).toFixed(2)}s` : `${ms}ms`; }
   function getStatusDisplay(status: number, cached?: boolean): string {

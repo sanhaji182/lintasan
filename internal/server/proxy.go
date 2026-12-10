@@ -3241,7 +3241,7 @@ func (p *ProxyHandler) logRequestCost(model, connID, provider, oauthSessionID st
 	id := uuid.New().String()
 	p.db.Conn().Exec(`
 		INSERT INTO request_logs (id, connection_id, provider, oauth_session_id, model, status, input_tokens, output_tokens, latency_ms, cached, error, created_at, credits, cached_tokens)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now', 'localtime'), ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
 	`, id, connID, provider, oauthSessionID, model, status, tokensIn, tokensOut, latencyMs, cachedInt, errMsg, creditsVal, cachedTokVal)
 	if p.telemetry != nil {
 		p.telemetry.Observe(provider, taskClass, mode, latencyMs, status, cached)

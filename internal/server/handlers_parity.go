@@ -1371,8 +1371,11 @@ func (s *Server) handleCacheAction(w http.ResponseWriter, r *http.Request) {
 // shape stable.
 func (s *Server) handleCosts(w http.ResponseWriter, r *http.Request) {
 	calc := cost.NewCalculator()
-	cutoffToday := "datetime('now', 'localtime', 'start of day')"
-	cutoffMonth := "datetime('now', 'localtime', 'start of month')"
+	// request_logs.created_at is UTC. "Today" / "this month" are Jakarta
+	// calendar boundaries, so start from the Jakarta date and shift back into
+	// UTC to compare against the stored column.
+	cutoffToday := dashboardTZCutoffSQL("")
+	cutoffMonth := dashboardTZCutoffSQL("start of month")
 	aggregate := func(cutoffExpr string) (float64, []map[string]any, int, int, int) {
 		var totalCost float64
 		byModelMap := map[string]*struct {

@@ -110,7 +110,8 @@ func (s *Server) handleAnalytics(w http.ResponseWriter, r *http.Request) {
 		cacheRate = float64(cached) / float64(total) * 100
 	}
 	daily := []map[string]any{}
-	rows, _ := s.db.Conn().Query("SELECT date(created_at), COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(credits),0) FROM request_logs GROUP BY date(created_at) ORDER BY date(created_at) DESC LIMIT 30")
+	dayExpr := sqlDateInDashboardTZ("created_at")
+	rows, _ := s.db.Conn().Query("SELECT " + dayExpr + ", COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0), COALESCE(SUM(credits),0) FROM request_logs GROUP BY " + dayExpr + " ORDER BY " + dayExpr + " DESC LIMIT 30")
 	if rows != nil {
 		defer rows.Close()
 		for rows.Next() {
@@ -162,7 +163,8 @@ func (s *Server) handleUsage(w http.ResponseWriter, r *http.Request) {
 		}
 		rows.Err()
 	}
-	rows, _ = s.db.Conn().Query("SELECT date(created_at), COUNT(*), COALESCE(SUM(input_tokens+output_tokens),0) FROM request_logs GROUP BY date(created_at) ORDER BY date(created_at) DESC LIMIT 30")
+	usageDayExpr := sqlDateInDashboardTZ("created_at")
+	rows, _ = s.db.Conn().Query("SELECT " + usageDayExpr + ", COUNT(*), COALESCE(SUM(input_tokens+output_tokens),0) FROM request_logs GROUP BY " + usageDayExpr + " ORDER BY " + usageDayExpr + " DESC LIMIT 30")
 	if rows != nil {
 		defer rows.Close()
 		for rows.Next() {

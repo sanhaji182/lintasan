@@ -438,7 +438,11 @@ func (s *Server) runMaintenanceLoop(ctx context.Context) {
 			}
 			if retentionDays > 0 {
 				cutoff := fmt.Sprintf("-%d days", retentionDays)
-				_, _ = conn.Exec("DELETE FROM request_logs WHERE created_at < datetime('now', 'localtime', ?)", cutoff)
+				// request_logs.created_at is UTC (see internal/db schema note).
+				_, _ = conn.Exec("DELETE FROM request_logs WHERE created_at < datetime('now', ?)", cutoff)
+				// webhook_deliveries.created_at is still written in wall-clock
+				// WIB, so its window must stay on 'localtime' until that table
+				// is migrated too.
 				_, _ = conn.Exec("DELETE FROM webhook_deliveries WHERE created_at < datetime('now', 'localtime', ?)", cutoff)
 			}
 		}
