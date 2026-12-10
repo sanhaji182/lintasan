@@ -114,7 +114,12 @@ func (d *DB) migrate() error {
 			output_tokens INTEGER DEFAULT 0,
 			latency_ms INTEGER DEFAULT 0,
 			error TEXT,
-			created_at TEXT DEFAULT (datetime('now', 'localtime')),
+			-- UTC. SQLite's datetime('now') is UTC unless 'localtime' is
+			-- passed; every reader converts to the dashboard zone on render.
+			-- Do not reintroduce 'localtime' here: it silently shifts the
+			-- whole analytics surface by 7h (see lintasan-development
+			-- references/timestamp-timezone-consistency.md).
+			created_at TEXT DEFAULT (datetime('now')),
 			combo_name TEXT,
 			cached INTEGER DEFAULT 0
 		)`,
@@ -345,6 +350,32 @@ func (d *DB) migrate() error {
 	if done, _ := d.GetSetting("migration_admin_pwd_rotation_v1"); done != "1" {
 		d.conn.Exec("UPDATE users SET must_change_password = 1 WHERE role = 'admin'")
 		d.SetSetting("migration_admin_pwd_rotation_v1", "1")
+	}
+
+	// One-time backfill: request_logs.created_at moved from wall-clock WIB
+	// (datetime('now','localtime')) to UTC (datetime('now')). Rows written by
+	// any older binary are still 7 hours ahead of the new contract, which the
+	// dashboard would render as "in the future" and which would fall into the
+	// wrong Jakarta day for the analytics buckets.
+	//
+	// Precondition, verified on the production DB before this shipped:
+	//   SELECT SUM(created_at LIKE '%T%'), SUM(created_at LIKE '%Z'), COUNT(*)
+	//     FROM request_logs;
+	//   -> 0 | 0 | all rows
+	// i.e. every row was written by the localtime writer, so shifting all of
+	// them once is correct. A mixed column would need per-row classification
+	// instead of this blanket sweep — do NOT run this against such a DB.
+	//
+	// The marker makes the sweep run exactly once even if the process is
+	// restarted mid-deploy, so a second boot can never shift an already-UTC row.
+	if done, _ := d.GetSetting("migration_request_logs_utc_v1"); done != "1" {
+		if _, err := d.conn.Exec("UPDATE request_logs SET created_at = datetime(created_at, '-7 hours')"); err != nil {
+			// Leave the marker unset so the sweep is retried on the next boot
+			// rather than silently leaving the column half-migrated.
+			fmt.Fprintf(os.Stderr, "Warning: request_logs UTC backfill failed: %v\n", err)
+		} else {
+			d.SetSetting("migration_request_logs_utc_v1", "1")
+		}
 	}
 
 	return nil

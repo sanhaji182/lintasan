@@ -906,7 +906,8 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	if err := s.db.Conn().QueryRow("SELECT AVG(latency_ms) FROM request_logs WHERE status = 200").Scan(&avgLatency); err != nil {
 		avgLatency = sql.NullFloat64{Valid: false}
 	}
-	if err := s.db.Conn().QueryRow("SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) FROM request_logs WHERE created_at >= date('now')").Scan(&totalTokensIn, &totalTokensOut); err != nil {
+	// request_logs.created_at is UTC; "today" means the Jakarta calendar day.
+	if err := s.db.Conn().QueryRow("SELECT COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0) FROM request_logs WHERE "+sqlDateInDashboardTZ("created_at")+" = "+sqlNowInDashboardTZ()).Scan(&totalTokensIn, &totalTokensOut); err != nil {
 		totalTokensIn, totalTokensOut = 0, 0
 	}
 
@@ -973,7 +974,7 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 	for day := -6; day <= 0; day++ {
 		dayStr := strconv.Itoa(day)
 		var count int
-		if err := s.db.Conn().QueryRow("SELECT COALESCE(COUNT(*),0) FROM request_logs WHERE date(created_at) = date('now', ? || ' days', 'localtime')", dayStr).Scan(&count); err != nil {
+		if err := s.db.Conn().QueryRow("SELECT COALESCE(COUNT(*),0) FROM request_logs WHERE "+sqlDateInDashboardTZ("created_at")+" = date('now', ? || ' days', '"+dashboardTZModifier+"')", dayStr).Scan(&count); err != nil {
 			count = 0
 		}
 		requestVolume = append(requestVolume, count)

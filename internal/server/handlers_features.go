@@ -186,10 +186,11 @@ func (s *Server) handleSavingsHistory(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 
 	byDate := map[string]map[string]any{}
+	savingsDayExpr := sqlDateInDashboardTZ("created_at")
 	if rows, err := s.db.Conn().Query(`
-		SELECT date(created_at) as d, COUNT(*) as requests, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens
+		SELECT ` + savingsDayExpr + ` as d, COUNT(*) as requests, COALESCE(SUM(input_tokens + output_tokens), 0) as tokens
 		FROM request_logs
-		GROUP BY date(created_at)
+		GROUP BY ` + savingsDayExpr + `
 		ORDER BY d DESC
 		LIMIT 30
 	`); err == nil {
@@ -288,7 +289,7 @@ func (s *Server) handleTranslate(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleTranslateFormats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{
-		"formats": []string{"openai", "anthropic", "gemini", "cohere", "mistral"},
+		"formats":     []string{"openai", "anthropic", "gemini", "cohere", "mistral"},
 		"auto_detect": true,
 	})
 }
