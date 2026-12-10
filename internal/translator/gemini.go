@@ -321,7 +321,10 @@ func openaiToolsToGemini(tools []any) []map[string]any {
 		declarations = append(declarations, map[string]any{
 			"name":        fn["name"],
 			"description": fn["description"],
-			"parameters":  fn["parameters"],
+			// Google accepts only a subset of OpenAPI schema here and rejects the
+			// whole request on an unknown keyword (e.g. `const` from a oneOf
+			// discriminated union). Rewrite before forwarding.
+			"parameters": SanitizeGeminiSchema(fn["parameters"]),
 		})
 	}
 	if len(declarations) == 0 {
