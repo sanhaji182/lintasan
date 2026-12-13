@@ -564,6 +564,13 @@ func (s *Server) routes() {
 	s.mux.HandleFunc("GET /api/connections/pools", s.handleGetConnectionPools)
 	s.mux.HandleFunc("GET /api/connections/balances", s.handleGetAllBalances)
 	s.mux.HandleFunc("GET /api/connections/{id}/balance", s.handleGetConnectionBalance)
+	// Per-connection model selection (Task 7). GET lists every discovered model
+	// with liveness + rank and reports drift; PUT full-replaces the enabled set,
+	// where an empty set means "back to every active model". Auth is the same
+	// /api/connections boundary as the routes above; PUT is admin-only via
+	// isAdminOnlyRoute's mutating-prefix rule.
+	s.mux.HandleFunc("GET /api/connections/{id}/model-prefs", s.handleGetModelPrefs)
+	s.mux.HandleFunc("PUT /api/connections/{id}/model-prefs", s.handlePutModelPrefs)
 	s.mux.HandleFunc("POST /api/connections/import-curl", s.handleCurlImport)
 	s.mux.HandleFunc("POST /api/connections/bulk-test", s.handleBulkTestConnections)
 	s.mux.HandleFunc("POST /api/connections/bulk-delete", s.handleBulkDeleteConnections)
