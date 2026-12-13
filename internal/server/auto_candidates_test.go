@@ -52,33 +52,63 @@ func seedAutoConn(t *testing.T, s *Server, connID string, models ...string) {
 	}
 }
 
-// ─── Characterization: today one connection yields one provider ─────────────
+// ─── Contract: the single-model defect is GONE ──────────────────────────────
 
-// TestBuildAutoProviders_OnlyOneModelPerConnection_Baseline locks in the current
-// defective behaviour. It is SUPPOSED to pass right now.
+// TestBuildAutoProviders_AllModelsPerConnection_Baseline replaces the former
+// characterization test.
 //
-// If this test starts failing, someone changed the selection semantics — which
-// is exactly what Task 5 does. When that lands, replace this test with the new
-// contract rather than "fixing" it to match, or the regression it documents
-// becomes invisible again.
-func TestBuildAutoProviders_OnlyOneModelPerConnection_Baseline(t *testing.T) {
+// HISTORY: this test used to assert the DEFECT — "1 connection with 3 models
+// yields 1 provider, the alphabetically first model". It was written to fail
+// loudly the moment the selection logic changed, with an instruction to replace
+// it rather than loosen it. Task 5 is that change, so the same shape now asserts
+// the fixed contract: 3 models in, 3 providers out, and the order is by
+// smartness rather than alphabet.
+//
+// It also pins the property the old map could not express: provider IDs are
+// per-(connection, model), so the three providers are DISTINCT keys. With a bare
+// connection id they would collide and two models would be unreachable.
+func TestBuildAutoProviders_AllModelsPerConnection_Baseline(t *testing.T) {
 	s, _ := newTestServer(t, &config.Config{MasterKey: autoCandidatesMasterKey})
 	seedAutoConn(t, s, "conn-baruna", "deepseek-4.1-flash-1m", "gpt-6.2-sol", "glm-5.4")
 
-	providers, _, modelByID := s.proxy.buildAutoProviders()
+	providers, connByID, modelByID := s.proxy.buildAutoProviders()
 
-	if len(providers) != 1 {
-		t.Fatalf("baseline assumption broken: %d providers for a 1-connection/3-model setup, want 1. "+
-			"If this changed, the single-model defect was fixed — update this characterization test "+
-			"to the new contract instead of loosening it.", len(providers))
+	if len(providers) != 3 {
+		t.Fatalf("got %d providers for a 1-connection/3-model setup, want 3 (one per selected model); got %v",
+			len(providers), providerModels(providers))
 	}
-	if got := modelByID["conn-baruna"]; got != "deepseek-4.1-flash-1m" {
-		t.Fatalf("baseline model = %q, want %q (alphabetically first, NOT the best)", got, "deepseek-4.1-flash-1m")
+
+	// Deterministic ranking: gpt-6.2-sol is the smartest by name, so it must lead.
+	if providers[0].Model != "gpt-6.2-sol" {
+		t.Fatalf("top provider model = %q, want gpt-6.2-sol (highest smartness score); order = %v",
+			providers[0].Model, providerModels(providers))
 	}
-	// The map is keyed by connection ID alone, which is why a second model has
-	// nowhere to live even in principle: modelByID[conn] holds one string.
-	if got := providers[0].Model; got != "deepseek-4.1-flash-1m" {
-		t.Fatalf("provider model = %q, want the same single alphabetically-first model", got)
+
+	// Distinct composite identities — with a bare connection id these three
+	// providers would share one map key and two models would be unreachable.
+	seen := map[string]bool{}
+	for _, pr := range providers {
+		if pr.ID == "" {
+			t.Fatal("provider has empty ID")
+		}
+		if seen[pr.ID] {
+			t.Fatalf("duplicate provider ID %q — connection+model identity is not unique", pr.ID)
+		}
+		seen[pr.ID] = true
+		if pr.ConnectionID != "conn-baruna" {
+			t.Fatalf("provider %q ConnectionID = %q, want conn-baruna", pr.ID, pr.ConnectionID)
+		}
+		if got := modelByID[pr.ID]; got != pr.Model {
+			t.Fatalf("modelByID[%q] = %q, want %q", pr.ID, got, pr.Model)
+		}
+		if connByID[pr.ID] == nil {
+			t.Fatalf("connByID[%q] missing", pr.ID)
+		}
+	}
+	// A connection with several models must NOT get a bare-id alias: that would
+	// resolve to "whichever model happened to be written last".
+	if _, ok := modelByID["conn-baruna"]; ok {
+		t.Fatal("ambiguous bare connection id registered while the connection has 3 models")
 	}
 }
 
@@ -88,7 +118,9 @@ func TestBuildAutoProviders_OnlyOneModelPerConnection_Baseline(t *testing.T) {
 //
 // Three active models on ONE connection must produce three routing candidates.
 // Today it produces one, so this fails with
-//   "got 1 candidates, want 3"
+//
+//	"got 1 candidates, want 3"
+//
 // which is the defect stated as an assertion.
 //
 // It deliberately does NOT prescribe a new type name (autoCandidate vs
