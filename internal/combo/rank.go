@@ -32,6 +32,24 @@ type ModelCandidate struct {
 	PriceFactor   float64 // relative cost multiplier, 0 = unknown (NOT free)
 	Health        ModelHealthInfo
 	RankBoost     float64 // from connection_model_prefs.rank_boost; additive, unweighted
+
+	// QualityOverride is the operator's hand-tuned capability score, read from
+	// connection_model_prefs.quality_override (locked decision #1, 2026-12-13).
+	//
+	// nil  = no override; SmartnessScore(ModelID) decides, and the ranking is a
+	//        guess read off the NAME.
+	// non-nil = this value decides the smartness axis, used as-is (clamped to
+	//        0..1). It is NOT blended with the heuristic — "menang mutlak" means
+	//        the name stops mattering for this axis, nothing more.
+	//
+	// A POINTER, not a float64: 0.0 is a legitimate (terrible) score and must
+	// stay distinguishable from "unset". Collapsing the two would make
+	// "override to 0" silently impossible to express.
+	//
+	// SCOPE: it replaces exactly one axis. Health, latency, context, cost, the
+	// rank boost, the uncensored penalty and the dead penalty all still apply —
+	// an override is not a licence to bypass locked decision #2.
+	QualityOverride *float64
 }
 
 // RankWeights controls the composite score.
@@ -268,11 +286,18 @@ type RankBreakdown struct {
 	ModelID      string
 	ConnectionID string
 
-	Smartness float64 // SmartnessScore, 0..1
+	Smartness float64 // 0..1 — from SmartnessScore OR QualityOverride, see SmartnessSource
 	Health    float64 // normalised success rate, 0..1
 	Latency   float64 // 0..1
 	Context   float64 // 0..1
 	Cost      float64 // 0..1
+
+	// SmartnessSource says where Smartness came from: "override" when the
+	// operator's hand-tuned quality_override decided it, "name" when the
+	// model-name heuristic did. Locked decision #1 requires the score's SOURCE
+	// to be displayable — a dashboard that shows 0.95 without saying "a human
+	// set this" is presenting a guess as a measurement.
+	SmartnessSource string
 
 	UncensorPenalty float64 // subtracted
 	DeadPenalty     float64 // subtracted
@@ -281,18 +306,43 @@ type RankBreakdown struct {
 	Score float64 // the sum: what RankModels sorts on
 }
 
+// Smartness source values, as they appear in RankBreakdown.SmartnessSource and
+// therefore in any JSON/UI built from it.
+const (
+	SmartnessSourceName     = "name"
+	SmartnessSourceOverride = "override"
+)
+
+// smartnessAxis resolves the smartness axis for one candidate: the operator's
+// override when set, the name heuristic otherwise.
+//
+// THE CLAMP IS NOT DECORATION. The composite assumes every component is 0..1
+// (the dead penalty of 1.0 is sized against that assumption); a stored 7.5 from
+// a hand-edited DB row would otherwise dominate every other axis and make the
+// weight meaningless. Out-of-range input is clamped rather than rejected because
+// this runs on the request path — a bad row must degrade to a bounded score, not
+// fail the request.
+func smartnessAxis(c ModelCandidate) (score float64, source string) {
+	if c.QualityOverride != nil {
+		return clamp01(*c.QualityOverride), SmartnessSourceOverride
+	}
+	return SmartnessScore(c.ModelID), SmartnessSourceName
+}
+
 // ExplainRank scores one candidate and returns every component that produced
 // the score. Pure function of (candidate, weights) — no state, no DB.
 func ExplainRank(c ModelCandidate, w RankWeights) RankBreakdown {
+	smartness, source := smartnessAxis(c)
 	b := RankBreakdown{
-		ModelID:      c.ModelID,
-		ConnectionID: c.ConnectionID,
-		Smartness:    SmartnessScore(c.ModelID),
-		Health:       healthScore(c.Health),
-		Latency:      latencyScore(c.Health.LatencyMS),
-		Context:      ctxScore(c.ContextWindow),
-		Cost:         costScore(c.PriceFactor),
-		RankBoost:    c.RankBoost,
+		ModelID:         c.ModelID,
+		ConnectionID:    c.ConnectionID,
+		Smartness:       smartness,
+		SmartnessSource: source,
+		Health:          healthScore(c.Health),
+		Latency:         latencyScore(c.Health.LatencyMS),
+		Context:         ctxScore(c.ContextWindow),
+		Cost:            costScore(c.PriceFactor),
+		RankBoost:       c.RankBoost,
 	}
 	b.Score = w.Smartness*b.Smartness +
 		w.Health*b.Health +

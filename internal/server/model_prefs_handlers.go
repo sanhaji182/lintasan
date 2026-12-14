@@ -71,14 +71,16 @@ type modelPrefsModelView struct {
 	Rank          float64              `json:"rank"`
 	Score         float64              `json:"score"`
 	RankBoost     float64              `json:"rank_boost"`
-	// QualityOverride is surfaced for transparency only. NOTE: nothing scores
-	// with it yet — combo.ModelCandidate has no override field, so ExplainRank
-	// below (and the live router) still ranks by the name heuristic alone;
-	// modelQualityOverride is currently called by no one. Stored and displayed
-	// so a hand-tuned value is never silently hidden, but do not read this
-	// response as evidence the ranker honours it.
+	// QualityOverride is the operator's hand-tuned capability score (nil = unset).
+	// When non-nil it REPLACES the name heuristic for the smartness axis, exactly
+	// as it does in the live router — Score below is computed with it applied, so
+	// the panel's order matches what auto-routing will actually do.
 	QualityOverride *float64 `json:"quality_override"`
-	Note            string   `json:"note,omitempty"`
+	// SmartnessSource is "override" or "name": where this model's smartness axis
+	// came from. Locked decision #1 requires the source to be visible — a score
+	// of 0.95 that a human typed must not read as a measurement.
+	SmartnessSource string `json:"smartness_source"`
+	Note            string `json:"note,omitempty"`
 }
 
 // modelPrefsDriftView mirrors ModelPrefsDrift with stable JSON names.
@@ -208,6 +210,9 @@ func (s *Server) handleGetModelPrefs(w http.ResponseWriter, r *http.Request) {
 				Attempts:    h.Attempts,
 			},
 			RankBoost: pr.boost,
+			// The panel must score with the SAME inputs the router uses, or it
+			// silently disagrees with the routing decision it is meant to explain.
+			QualityOverride: pr.override,
 		}
 		breakdown := combo.ExplainRank(cand, weights)
 
@@ -228,6 +233,7 @@ func (s *Server) handleGetModelPrefs(w http.ResponseWriter, r *http.Request) {
 			Score:           breakdown.Score,
 			RankBoost:       pr.boost,
 			QualityOverride: pr.override,
+			SmartnessSource: breakdown.SmartnessSource,
 			Note:            pr.note,
 		}
 		scoredRows = append(scoredRows, scored{view: view, score: breakdown.Score})

@@ -147,29 +147,25 @@ func (p *ProxyHandler) modelPrefRow(connID, modelID string) (pref ModelPref, fou
 	return pref, true
 }
 
-// modelRankBoost returns the additive ranking nudge for (connID, modelID).
+// modelRankTuning reads the two per-model ranking knobs — rank_boost and
+// quality_override — in ONE query.
 //
-// Returns 0 — a no-op in the scorer — when there is no row or the read fails. A
-// boost is a tie-breaker, never a filter, so failing to read it must not change
-// which models are eligible.
-func (p *ProxyHandler) modelRankBoost(connID, modelID string) float64 {
+// WHY ONE HELPER: both live in the same connection_model_prefs row, and this is
+// called once per candidate on the request path. Two separate accessors (the
+// previous modelRankBoost/modelQualityOverride pair) read that row twice, so a
+// 28-model provider did 56 serialised round-trips against a MaxOpenConns(1)
+// SQLite handle instead of 28.
+//
+// override is nil when the column is NULL: 0.0 is a legitimate score and must
+// not be confused with "unset". A missing row or a read failure yields
+// (0, nil) — both knobs are preferences, never filters, so failing to read them
+// must not change which models are eligible.
+func (p *ProxyHandler) modelRankTuning(connID, modelID string) (boost float64, override *float64) {
 	pref, ok := p.modelPrefRow(connID, modelID)
 	if !ok {
-		return 0
+		return 0, nil
 	}
-	return pref.RankBoost
-}
-
-// modelQualityOverride returns the locked decision #1 override score, if set.
-//
-// ok=false means "no override" and the caller must use the heuristic. ok=true
-// means the value wins outright — no blending, no penalty on top.
-func (p *ProxyHandler) modelQualityOverride(connID, modelID string) (float64, bool) {
-	pref, ok := p.modelPrefRow(connID, modelID)
-	if !ok || pref.QualityOverride == nil {
-		return 0, false
-	}
-	return *pref.QualityOverride, true
+	return pref.RankBoost, pref.QualityOverride
 }
 
 // UpsertModelPref writes one preference row, preserving fields the caller did

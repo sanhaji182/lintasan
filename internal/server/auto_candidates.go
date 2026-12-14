@@ -73,6 +73,10 @@ type autoCandidate struct {
 	ctx    int64
 	price  float64
 	boost  float64
+	// quality is the operator's hand-tuned smartness score, nil when unset.
+	// Carried as a pointer all the way into combo.ModelCandidate so 0.0 stays
+	// distinguishable from "no override".
+	quality *float64
 }
 
 // key returns the composite identity of the candidate.
@@ -301,13 +305,19 @@ func (p *ProxyHandler) buildAutoCandidatesForMode(mode string) []autoCandidate {
 			p.applyConnectionAuth(&cc)
 			cc.TargetModel = m.ModelID
 
+			// Both per-model ranking knobs come from the same preference row, in
+			// one query. Reading them separately doubles the DB round-trips on the
+			// request path for no benefit.
+			boost, override := p.modelRankTuning(c.ID, m.ModelID)
+
 			out = append(out, autoCandidate{
-				conn:   &cc,
-				model:  m.ModelID,
-				health: p.autoModelHealth(c.ID, m.ModelID),
-				ctx:    m.ContextWindow,
-				price:  m.PriceFactor,
-				boost:  p.modelRankBoost(c.ID, m.ModelID),
+				conn:    &cc,
+				model:   m.ModelID,
+				health:  p.autoModelHealth(c.ID, m.ModelID),
+				ctx:     m.ContextWindow,
+				price:   m.PriceFactor,
+				boost:   boost,
+				quality: override,
 			})
 		}
 	}
@@ -381,6 +391,11 @@ func toRankCandidates(in []autoCandidate) []combo.ModelCandidate {
 			ContextWindow: ac.ctx,
 			PriceFactor:   ac.price,
 			RankBoost:     ac.boost,
+			// Locked decision #1: forwarded as a pointer so the ranker can tell
+			// "override to 0.0" from "no override". Dropping this here is exactly
+			// the gap this wiring closes — the column and the API existed while
+			// the ranker never saw the value.
+			QualityOverride: ac.quality,
 			Health: combo.ModelHealthInfo{
 				Alive:       ac.health.Alive,
 				SuccessRate: ac.health.SuccessRate,
