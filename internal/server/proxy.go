@@ -1096,6 +1096,30 @@ retryPass:
 		// fallback) would never actually iterate to it — the appended candidate is
 		// silently dropped. Re-checking len each iteration lets those appends work.
 		for i := 0; i < len(candidates); i++ {
+			// CLIENT-GONE GUARD (load-bearing: unbounded attempts without it).
+			//
+			// `auto` used to resolve to ONE model per connection, so a handful of
+			// candidates. Task 6 made every (connection, model) pair its own
+			// candidate: 2,424 of them on the production catalogue. Without this
+			// guard a client that went away mid-request kept the loop firing
+			// upstream at all 2,424 candidates; each attempt then failed against
+			// a dead context and was logged as 502 "context canceled". Measured
+			// on v0.29.3-326-g79bfae2: ONE cancelled client request wrote 2,424
+			// request_logs rows (69x the previous release's 35). That is not just
+			// wasted work — model_health reads the last 20 rows per
+			// (connection, model) and marks a model dead below a 0.2 success
+			// rate, so three such bursts declared 2,410 of 2,461 pairs dead,
+			// including a model that was answering 200 seconds earlier.
+			//
+			// A departed client must not keep slots, budget, or the log busy.
+			// Cancellation is not an upstream failure, so no log row and no
+			// breaker failure: the breaker-release already lives in
+			// failureUnlessClientGone, which the error paths still call for the
+			// attempt in flight when the client goes away.
+			if r.Context().Err() != nil {
+				p.autoDebugf("client gone before attempt=%d/%d; stopping auto fallback", i+1, len(candidates))
+				return
+			}
 			conn := candidates[i]
 
 			// PER-ATTEMPT MODEL (Task 6). Each candidate may carry its own
