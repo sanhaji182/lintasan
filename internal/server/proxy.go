@@ -78,6 +78,14 @@ type ProxyHandler struct {
 	qualityMu     sync.RWMutex                // protects qualityScores
 	qualityScores map[string]connQualityScore // quality feedback loop per connection
 
+	// healthCache memoises per-(connection, model) liveness for a few seconds.
+	// buildAutoCandidates asks for it once per candidate, and a provider that
+	// advertises 28 models would otherwise cost 56 SQLite round-trips on EVERY
+	// request (modelHealth runs two queries). Lazily initialised under
+	// healthCacheMu so no constructor change is needed; a nil map is benign.
+	healthCacheMu sync.Mutex
+	healthCache   map[string]cachedModelHealth
+
 	// --- Provider SDK (F1) ----------------------------------------------------
 	// providerReg holds Official-track providers; defaultProvider is the generic
 	// OpenAI-compatible fallback used for any unmigrated Format. providerSDK is
@@ -1089,14 +1097,29 @@ retryPass:
 		// silently dropped. Re-checking len each iteration lets those appends work.
 		for i := 0; i < len(candidates); i++ {
 			conn := candidates[i]
+
+			// PER-ATTEMPT MODEL (Task 6). Each candidate may carry its own
+			// TargetModel — that is how `auto*` routes now offer several models
+			// per connection. Everything below (circuit-breaker and quota log
+			// rows, the upstream body, the 401/502/429 attribution) must use
+			// THIS attempt's model, not the request-wide resolvedModel: a log row
+			// naming another candidate's model poisons per-model health, and
+			// per-model health is what ranks the next request.
+			attemptModel := resolvedModel
+			if conn.TargetModel != "" {
+				attemptModel = conn.TargetModel
+			}
+			p.autoDebugf("attempt=%d/%d conn=%s model=%s (requested=%s)",
+				i+1, len(candidates), conn.ID, attemptModel, resolvedModel)
+
 			// Circuit breaker check
 			breaker := p.getBreaker(conn.ID)
 			if !breaker.Allow() {
 				lastErr = fmt.Sprintf("circuit breaker open for %s", conn.ID)
 				lastStatusCode = 503
-				p.logRequest(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, 503, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+				p.logRequest(attemptModel, conn.ID, conn.Name, conn.oauthSessionID, 503, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
 				if p.fb != nil {
-					p.fb.RecordEvent(resolvedModel, "", fallback.ReasonCircuit, 503)
+					p.fb.RecordEvent(attemptModel, "", fallback.ReasonCircuit, 503)
 				}
 				// Connection fallback chains are model-wide operator routes. A combo is
 				// already an explicit request-lifetime scope (exact connection or
@@ -1128,9 +1151,9 @@ retryPass:
 			if p.quota != nil && !p.quota.Allow(conn.ID, estTokens) {
 				lastErr = fmt.Sprintf("quota exhausted for %s", conn.ID)
 				lastStatusCode = 429
-				p.logRequest(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, 429, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+				p.logRequest(attemptModel, conn.ID, conn.Name, conn.oauthSessionID, 429, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
 				if p.fb != nil {
-					p.fb.RecordEvent(resolvedModel, "", fallback.Reason429, 429)
+					p.fb.RecordEvent(attemptModel, "", fallback.Reason429, 429)
 				}
 				w.Header().Set("X-Lintasan-Quota-Skip", conn.ID)
 				continue
@@ -1138,7 +1161,7 @@ retryPass:
 
 			// Target model override for combos and heterogeneous model fallbacks
 			candidateBody := body
-			candidateModel := resolvedModel
+			candidateModel := attemptModel
 			if conn.TargetModel != "" && conn.TargetModel != resolvedModel {
 				candidateModel = conn.TargetModel
 				reqCopy := make(map[string]any, len(req))
@@ -1219,7 +1242,7 @@ retryPass:
 				if isAntigravityReauth(retryErr) {
 					lastStatusCode = http.StatusUnauthorized
 					p.flagConnectionReauth(conn.ID, candidateModel, lastErr)
-					p.logRequest(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, http.StatusUnauthorized, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, http.StatusUnauthorized, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
 					// A dead session is an ACCOUNT problem, not a model problem:
 					// other providers may serve this very model with a live key.
 					// Without this widening the loop simply ends and the caller
@@ -1233,7 +1256,7 @@ retryPass:
 						for _, c := range candidates {
 							tried = append(tried, c.ID)
 						}
-						if alternates := p.findAlternateConnectionsForModel(resolvedModel, tried); len(alternates) > 0 {
+						if alternates := p.findAlternateConnectionsForModel(candidateModel, tried); len(alternates) > 0 {
 							candidates = append(candidates, alternates...)
 						}
 					}
@@ -1241,10 +1264,10 @@ retryPass:
 				}
 				failureUnlessClientGone(breaker, r.Context())
 				p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
-				p.logRequest(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+				p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
 				if p.fb != nil {
 					if should, reason := fallback.ShouldTriggerFallback(502, false, false); should {
-						p.fb.RecordEvent(resolvedModel, "", reason, 502)
+						p.fb.RecordEvent(candidateModel, "", reason, 502)
 					}
 				}
 				continue
@@ -1350,7 +1373,7 @@ retryPass:
 					} else {
 						p.markPoolAccountAuthFailed(conn.PoolID, poolAccountID)
 					}
-					p.logRequest(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
 
 					if poolResp, poolAcct := p.retryPoolAccounts(r, conn, candidateBody, candidateModel, start, taskClass, modeLabel, &lastErr, &lastStatusCode); poolResp != nil {
 						if poolResp.StatusCode < 400 {
@@ -1372,7 +1395,7 @@ retryPass:
 					}
 				} else {
 					p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
-					p.logRequest(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
 				}
 
 				if !recovered {
@@ -1380,7 +1403,7 @@ retryPass:
 					// it IS the connection that is unusable.
 					breaker.Failure()
 					if p.fb != nil {
-						p.fb.RecordEvent(resolvedModel, "", fallback.Reason401, resp.StatusCode)
+						p.fb.RecordEvent(candidateModel, "", fallback.Reason401, resp.StatusCode)
 					}
 
 					// If the loop still has candidates, just advance to the next.
@@ -1398,7 +1421,7 @@ retryPass:
 						tried = append(tried, c.ID)
 					}
 					if comboName == "" {
-						if alternates := p.findAlternateConnectionsForModel(resolvedModel, tried); len(alternates) > 0 {
+						if alternates := p.findAlternateConnectionsForModel(candidateModel, tried); len(alternates) > 0 {
 							candidates = append(candidates, alternates...)
 						}
 					}
@@ -1534,7 +1557,7 @@ retryPass:
 					// before a refusal can arrive, so writing that chunk would commit the
 					// response and strand the failover.
 					streamBuffer, tokensOut, qCostStream, streamErr =
-						p.streamQoderToOpenAICost(r.Context(), resp.Body, w, flusher, resolvedModel, commit)
+						p.streamQoderToOpenAICost(r.Context(), resp.Body, w, flusher, candidateModel, commit)
 				case conn.Format == "commandcode":
 					// CommandCode Alpha speaks NDJSON, not OpenAI SSE, so it needs its own
 					// translator. It deliberately does NOT go through the commit gate: the
@@ -1551,11 +1574,11 @@ retryPass:
 					// map alone, exactly as before.
 					w.WriteHeader(resp.StatusCode)
 					commit.MarkStatusWritten()
-					streamBuffer, tokensOut = p.pipeCCAlphaStreamToOpenAI(resp.Body, w, flusher, resolvedModel, commit)
+					streamBuffer, tokensOut = p.pipeCCAlphaStreamToOpenAI(resp.Body, w, flusher, candidateModel, commit)
 					commit.MarkBodyWritten()
 				case p.isAntigravityNative(conn):
 					// Cloud Code SSE (data: {"response": <gemini>}) → OpenAI SSE.
-					streamBuffer, tokensOut, streamErr = p.streamAntigravityToOpenAI(resp.Body, w, flusher, resolvedModel, commit)
+					streamBuffer, tokensOut, streamErr = p.streamAntigravityToOpenAI(resp.Body, w, flusher, candidateModel, commit)
 				default:
 					// Every other provider: pump bytes straight through, committing on
 					// the first frame that carries content. A transport-level failure
@@ -1612,7 +1635,7 @@ retryPass:
 							tried = append(tried, c.ID)
 						}
 						if comboName == "" {
-							if alternates := p.findAlternateConnectionsForModel(resolvedModel, tried); len(alternates) > 0 {
+							if alternates := p.findAlternateConnectionsForModel(candidateModel, tried); len(alternates) > 0 {
 								candidates = append(candidates, alternates...)
 							}
 						}
@@ -1654,11 +1677,11 @@ retryPass:
 					if resp.StatusCode == 200 {
 						quota.RecordQuota(p.db.Conn(), conn.ID, tokensIn+tokensOut)
 						if p.costTracker != nil {
-							p.costTracker.Record(resolvedModel, conn.ID, tokensIn, tokensOut)
+							p.costTracker.Record(candidateModel, conn.ID, tokensIn, tokensOut)
 						}
 						if p.wm != nil {
 							p.wm.Fire("request.success", map[string]interface{}{
-								"model":  resolvedModel,
+								"model":  candidateModel,
 								"status": resp.StatusCode,
 							})
 						}
@@ -1669,13 +1692,13 @@ retryPass:
 						}
 					}
 
-					p.logRequestCost(resolvedModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostStream)
+					p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostStream)
 					if ttft := commit.TTFT(); ttft > 0 {
 						metrics.ObserveTTFT(ttft.Seconds())
 					}
-					p.emitGenAISpan(r, start, conn.Name, model, resolvedModel, resp.StatusCode, tokensIn, tokensOut, qCostStream.CachedTokens, commit.TTFT().Milliseconds(), true, false, "")
+					p.emitGenAISpan(r, start, conn.Name, model, candidateModel, resp.StatusCode, tokensIn, tokensOut, qCostStream.CachedTokens, commit.TTFT().Milliseconds(), true, false, "")
 					if resp.StatusCode == 200 {
-						p.maybeMirrorShadow(req, resolvedModel, time.Since(start).Milliseconds(), tokensIn, tokensOut)
+						p.maybeMirrorShadow(req, candidateModel, time.Since(start).Milliseconds(), tokensIn, tokensOut)
 					}
 
 					if comboName != "" && resp.StatusCode == 200 {
@@ -1690,7 +1713,7 @@ retryPass:
 
 					// Plugin post-response hook (stream already sent, side-effects only)
 					if p.pm != nil {
-						p.pm.ExecuteResponseHook(r.Context(), conn.ID, resolvedModel, streamBuffer)
+						p.pm.ExecuteResponseHook(r.Context(), conn.ID, candidateModel, streamBuffer)
 					}
 					return
 				}
@@ -1725,7 +1748,7 @@ retryPass:
 
 			// Plugin post-response hook: transform response body
 			if p.pm != nil {
-				if transformedResp, err := p.pm.ExecuteResponseHook(r.Context(), conn.ID, resolvedModel, b); err != nil {
+				if transformedResp, err := p.pm.ExecuteResponseHook(r.Context(), conn.ID, candidateModel, b); err != nil {
 					fmt.Fprintf(os.Stderr, "plugin post-response error: %v\n", err)
 				} else {
 					b = transformedResp
@@ -1742,7 +1765,7 @@ retryPass:
 			// through, because a passthrough would hand envelope JSON to the client.
 			var qCostNonStream costSample
 			if p.isQoder(conn) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				assembled, qCost, qErr := p.qoderNonStreamResponseCost(r.Context(), io.NopCloser(bytes.NewReader(b)), resolvedModel)
+				assembled, qCost, qErr := p.qoderNonStreamResponseCost(r.Context(), io.NopCloser(bytes.NewReader(b)), candidateModel)
 				if qErr != nil {
 					lastErr = qErr.Error()
 					lastStatusCode = http.StatusBadGateway
@@ -1757,7 +1780,7 @@ retryPass:
 			// Antigravity: the upstream body wraps a Gemini response in
 			// {"response": ...}; translate it back to one OpenAI completion.
 			if p.isAntigravityNative(conn) && resp.StatusCode >= 200 && resp.StatusCode < 300 {
-				assembled, agPrompt, agCompletion, agErr := p.antigravityNonStreamResponse(b, resolvedModel)
+				assembled, agPrompt, agCompletion, agErr := p.antigravityNonStreamResponse(b, candidateModel)
 				if agErr != nil {
 					lastErr = agErr.Error()
 					lastStatusCode = http.StatusBadGateway
@@ -1850,7 +1873,7 @@ retryPass:
 
 			if p.wm != nil {
 				p.wm.Fire("request.success", map[string]interface{}{
-					"model":  resolvedModel,
+					"model":  candidateModel,
 					"status": resp.StatusCode,
 				})
 			}
@@ -2685,33 +2708,97 @@ func (p *ProxyHandler) appendModelFallbacks(candidates []*Connection, model stri
 	return candidates
 }
 
-// resolveAutoCombo builds a Provider list from all active connections that
-// expose at least one model, scores them with combo.ResolveAuto for the given
-// auto mode, and returns the connections ordered best-first. The resolved model
-// is the top provider's model so the upstream request targets a concrete model.
+// resolveAutoCombo builds the ordered candidate list for an auto alias.
+//
+// BEHAVIOUR CHANGE (Task 5 + 6): the returned []*Connection is no longer "one
+// connection, one model chosen globally". Each returned connection is a
+// per-candidate COPY whose TargetModel is THAT candidate's model, and the same
+// connection may legitimately appear several times with different models. The
+// request loop already honours conn.TargetModel per attempt (it rewrites the
+// outbound body when TargetModel != resolvedModel), so attempt N uses candidate
+// N's model — that is Task 6, and it is why this widening is safe.
+//
+// Previously this sorted CONNECTIONS with combo.ResolveAuto and pinned the top
+// connection's model for every attempt. With several models per connection that
+// would have sent each attempt a model belonging to a different candidate.
 func (p *ProxyHandler) resolveAutoCombo(mode string) ([]*Connection, string, bool) {
-	providers, connByID, modelByID := p.buildAutoProviders()
-	if len(providers) == 0 {
+	cands := p.buildAutoCandidatesForMode(mode)
+	if len(cands) == 0 {
 		return nil, mode, false
 	}
-	ranked := combo.ResolveAuto(mode, providers)
-	if len(ranked) == 0 {
-		return nil, mode, false
+
+	// combo.ResolveAuto still gets a say in connection ORDERING (it knows the
+	// lane's connection weights: quota, cost, freshness), but the model set and
+	// the per-model ranking come from buildAutoCandidatesForMode. Resolving to
+	// combined keys keeps one entry per (connection, model).
+	providers, _, _ := p.autoProvidersFromCandidates(cands)
+	if len(providers) > 0 {
+		ranked := combo.ResolveAuto(mode, providers)
+		if len(ranked) > 0 {
+			byKey := make(map[string]autoCandidate, len(cands))
+			for _, ac := range cands {
+				byKey[ac.key()] = ac
+			}
+			ordered := make([]autoCandidate, 0, len(cands))
+			used := make(map[string]bool, len(cands))
+			for _, pr := range ranked {
+				if ac, ok := byKey[pr.ID]; ok && !used[pr.ID] {
+					used[pr.ID] = true
+					ordered = append(ordered, ac)
+				}
+			}
+			// Anything ResolveAuto did not return (it returns all inputs today,
+			// but this must not depend on that) keeps its per-model rank, after
+			// the ones it ordered.
+			for _, ac := range cands {
+				if !used[ac.key()] {
+					ordered = append(ordered, ac)
+				}
+			}
+			cands = ordered
+		}
 	}
-	var out []*Connection
-	for _, pr := range ranked {
-		if c, ok := connByID[pr.ID]; ok {
-			out = append(out, c)
+
+	out := make([]*Connection, 0, len(cands))
+	resolvedModel := ""
+	for _, ac := range cands {
+		out = append(out, ac.conn)
+		if resolvedModel == "" {
+			resolvedModel = ac.model
 		}
 	}
 	if len(out) == 0 {
 		return nil, mode, false
 	}
-	resolvedModel := modelByID[ranked[0].ID]
-	if resolvedModel == "" {
-		resolvedModel = ranked[0].Model
+
+	// Operator diagnostic: this is the evidence that auto-routing considers MORE
+	// THAN ONE model/connection, which used to be impossible (one model per
+	// connection, chosen alphabetically). Gated behind auto_router_debug.
+	if len(cands) > 1 {
+		var b strings.Builder
+		for i, ac := range cands {
+			if i > 0 {
+				b.WriteString(" > ")
+			}
+			fmt.Fprintf(&b, "%s/%s", ac.conn.ID, ac.model)
+			if !ac.health.Alive {
+				b.WriteString("(dead)")
+			}
+		}
+		p.autoDebugf("mode=%s candidates=%d conns=%d order: %s",
+			mode, len(cands), countDistinctConns(cands), b.String())
 	}
+
 	return out, resolvedModel, true
+}
+
+// countDistinctConns counts how many distinct connections a candidate list spans.
+func countDistinctConns(cands []autoCandidate) int {
+	seen := make(map[string]bool, len(cands))
+	for _, ac := range cands {
+		seen[ac.conn.ID] = true
+	}
+	return len(seen)
 }
 
 // resolveTieredCombo orders candidates across tiers (subscription → api_key →
@@ -2719,8 +2806,21 @@ func (p *ProxyHandler) resolveAutoCombo(mode string) ([]*Connection, string, boo
 // cost-per-token. The current (highest-priority non-exhausted) tier's providers
 // come first, then remaining tiers as fallback. This gives the request loop a
 // tier-ordered candidate list so it naturally downgrades on failure.
+//
+// Each returned connection is a per-candidate copy carrying its own TargetModel,
+// so a tier change also changes the model actually sent (same contract as
+// resolveAutoCombo — see the Task 5/6 note there).
 func (p *ProxyHandler) resolveTieredCombo() ([]*Connection, string, bool) {
-	providers, connByID, modelByID := p.buildAutoProviders()
+	cands := p.buildAutoCandidates()
+	if len(cands) == 0 {
+		return nil, "tiered", false
+	}
+	byKey := make(map[string]autoCandidate, len(cands))
+	for _, ac := range cands {
+		byKey[ac.key()] = ac
+	}
+
+	providers, _, _ := p.autoProvidersFromCandidates(cands)
 	if len(providers) == 0 {
 		return nil, "tiered", false
 	}
@@ -2729,113 +2829,92 @@ func (p *ProxyHandler) resolveTieredCombo() ([]*Connection, string, bool) {
 		return nil, "tiered", false
 	}
 
-	// Current active tier first.
-	ordered := tc.Resolve()
-	// Then append providers from any remaining tiers as fallback, deduped.
-	seen := map[string]bool{}
-	var out []*Connection
+	// Current active tier first, then the remaining providers as fallback.
+	seen := make(map[string]bool, len(cands))
+	out := make([]*Connection, 0, len(cands))
 	appendProvider := func(pr combo.Provider) {
 		if seen[pr.ID] {
 			return
 		}
-		if c, ok := connByID[pr.ID]; ok {
+		if ac, ok := byKey[pr.ID]; ok {
 			seen[pr.ID] = true
-			out = append(out, c)
+			out = append(out, ac.conn)
 		}
 	}
-	for _, pr := range ordered {
+	for _, pr := range tc.Resolve() {
 		appendProvider(pr)
 	}
-	// Walk through remaining tiers for fallback coverage.
 	for _, pr := range providers {
 		appendProvider(pr)
 	}
 	if len(out) == 0 {
 		return nil, "tiered", false
 	}
-	resolvedModel := modelByID[out[0].ID]
+	// The resolved model is the TOP candidate's model, and each candidate still
+	// carries its own — the loop overrides per attempt.
+	resolvedModel := out[0].TargetModel
+	if resolvedModel == "" {
+		resolvedModel = cands[0].model
+	}
 	return out, resolvedModel, true
 }
 
-// buildAutoProviders enumerates active connections (with a usable model) into
-// combo.Provider structs enriched with live quality/latency metrics, plus
-// lookup maps from provider ID back to the connection and its chosen model.
+// buildAutoProviders projects the connection × model candidate set into the
+// combo.Provider shape that combo.ResolveAuto / combo.AutoBuildCombo consume.
+//
+// THE BEHAVIOUR CHANGE (Task 5): this used to return ONE provider per
+// connection, built from a `ORDER BY model_id LIMIT 1` subquery. It now returns
+// one provider per (connection, selected model) pair, so a provider advertising
+// 28 models contributes 28 providers instead of 1.
+//
+// The three return values keep their original contract for existing callers:
+//
+//	providers — the flat, unranked list (ResolveAuto/AutoBuildCombo do the sorting)
+//	connByID  — keyed by combo.Provider.ID, which is now the COMPOSITE
+//	            connection+model identity, because a connection appears once per
+//	            model and a bare connection id would collide
+//	modelByID — same composite key → that provider's model id
+//
+// Callers that only need "the connection for this provider" keep working
+// unchanged, since connByID lookup returns the right connection for either key
+// shape present in `providers`. proxy.go's resolveAutoCombo/resolveTieredCombo
+// are updated in the same commit to use the candidate set directly and no longer
+// depend on a one-entry-per-connection assumption.
 func (p *ProxyHandler) buildAutoProviders() ([]combo.Provider, map[string]*Connection, map[string]string) {
-	rows, err := p.db.Conn().Query(`
-		SELECT c.id, c.name, c.base_url, c.api_key, COALESCE(c.oauth_provider,''), c.format, c.chat_path,
-		       c.auth_header, c.auth_prefix, c.is_active, c.priority,
-		       (SELECT m.model_id FROM discovered_models m
-		         WHERE m.connection_id = c.id AND m.is_active = 1
-		         ORDER BY m.model_id LIMIT 1) AS model_id
-		FROM connections c
-		WHERE c.is_active = 1
-		ORDER BY c.priority DESC`)
-	if err != nil {
+	return p.autoProvidersFromCandidates(p.buildAutoCandidates())
+}
+
+// autoProvidersFromCandidates is buildAutoProviders on an ALREADY BUILT candidate
+// set.
+//
+// Split out because resolveAutoCombo and resolveTieredCombo need both the
+// candidates (for per-model ordering and per-attempt models) AND the
+// combo.Provider view (for the lane's connection weighting). Building the
+// candidate set twice would mean two per-connection model queries and two
+// ranking passes for one request; this way each request builds it once.
+func (p *ProxyHandler) autoProvidersFromCandidates(cands []autoCandidate) ([]combo.Provider, map[string]*Connection, map[string]string) {
+	if len(cands) == 0 {
 		return nil, nil, nil
 	}
-	defer rows.Close()
 
-	type scannedAutoRow struct {
-		conn    Connection
-		modelID string
-	}
-	var scanned []scannedAutoRow
-	for rows.Next() {
-		var c Connection
-		var modelID sql.NullString
-		if rows.Scan(&c.ID, &c.Name, &c.BaseURL, &c.APIKey, &c.OAuthProvider, &c.Format, &c.ChatPath,
-			&c.AuthHeader, &c.AuthPrefix, &c.IsActive, &c.Priority, &modelID) != nil {
-			continue
-		}
-		if !modelID.Valid || modelID.String == "" {
-			continue // no usable model on this connection
-		}
-		scanned = append(scanned, scannedAutoRow{conn: c, modelID: modelID.String})
-	}
-	// Close rows BEFORE calling applyConnectionAuth / quotaRemainingFraction:
-	// SQLite's MaxOpenConns(1) deadlocks if a nested query runs while rows is open.
-	rows.Close()
+	providers := make([]combo.Provider, 0, len(cands))
+	connByID := make(map[string]*Connection, len(cands))
+	modelByID := make(map[string]string, len(cands))
 
-	var providers []combo.Provider
-	connByID := map[string]*Connection{}
-	modelByID := map[string]string{}
+	for _, ac := range cands {
+		health, quotaRemaining, costPerToken, latency, successRate, lastUsed :=
+			p.connAutoMetrics(ac.conn.ID, ac.conn.Name)
 
-	for _, row := range scanned {
-		c := row.conn
-		p.applyConnectionAuth(&c)
-		cc := c
-		connByID[c.ID] = &cc
-		modelByID[c.ID] = row.modelID
-
-		// Live metrics: default to neutral, override from the quality feedback loop.
-		health := 80
-		successRate := 0.8
-		latency := 500.0
-		var lastUsed time.Time
-		p.qualityMu.RLock()
-		if q, ok := p.qualityScores[c.ID]; ok {
-			successRate = q.SuccessEWMA
-			health = int(q.SuccessEWMA * 100)
-			if q.LatencyEWMA > 0 {
-				latency = q.LatencyEWMA
-			}
-			lastUsed = q.UpdatedAt
-		}
-		p.qualityMu.RUnlock()
-		// Quota remaining as a 0-1 fraction; 1.0 (full) when no limit configured.
-		quotaRemaining := p.quotaRemainingFraction(c.ID)
-		// Cost hint: "free"-named connections are treated as zero cost.
-		costPerToken := 1.0
-		if strings.Contains(strings.ToLower(c.Name), "free") {
-			costPerToken = 0.0
-		}
+		key := ac.key()
+		connByID[key] = ac.conn
+		modelByID[key] = ac.model
 
 		providers = append(providers, combo.Provider{
-			ID:             c.ID,
-			Name:           c.Name,
-			Model:          row.modelID,
-			ConnectionID:   c.ID,
-			APIKey:         c.APIKey,
+			ID:             key,
+			Name:           ac.conn.Name,
+			Model:          ac.model,
+			ConnectionID:   ac.conn.ID,
+			APIKey:         ac.conn.APIKey,
 			Health:         health,
 			QuotaRemaining: quotaRemaining,
 			CostPerToken:   costPerToken,
@@ -2844,6 +2923,23 @@ func (p *ProxyHandler) buildAutoProviders() ([]combo.Provider, map[string]*Conne
 			LastUsed:       lastUsed,
 		})
 	}
+
+	// Legacy key: also register the bare connection id, but ONLY when it is
+	// unambiguous (one model for that connection). A connection with several
+	// models must not silently resolve to "whichever model was written last" —
+	// that is the class of bug this whole change removes.
+	seenConn := make(map[string]int, len(cands))
+	for _, ac := range cands {
+		seenConn[ac.conn.ID]++
+	}
+	for _, ac := range cands {
+		if seenConn[ac.conn.ID] != 1 {
+			continue
+		}
+		connByID[ac.conn.ID] = ac.conn
+		modelByID[ac.conn.ID] = ac.model
+	}
+
 	return providers, connByID, modelByID
 }
 

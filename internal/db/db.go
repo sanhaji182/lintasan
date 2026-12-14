@@ -333,6 +333,11 @@ func (d *DB) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_shadow_comparisons_created ON shadow_comparisons(created_at)`,
 	}
 
+	// Per-(connection, model) user selection. DDL lives in
+	// migrations_model_prefs.go next to its rationale; appended here rather than
+	// inlined so the schema map in db.go stays readable.
+	migrations = append(migrations, modelPrefsMigrations()...)
+
 	for _, m := range migrations {
 		if _, err := d.conn.Exec(m); err != nil {
 			msg := strings.ToLower(err.Error())

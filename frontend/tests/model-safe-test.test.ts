@@ -14,10 +14,11 @@ const mocks = vi.hoisted(() => ({
     return { data: [] };
   }),
   post: vi.fn(),
+  put: vi.fn(async () => ({ ok: true, enabled: 0 })),
   showToast: vi.fn(),
 }));
 
-vi.mock('$lib/api', () => ({ api: { get: mocks.get, post: mocks.post } }));
+vi.mock('$lib/api', () => ({ api: { get: mocks.get, post: mocks.post, put: mocks.put } }));
 vi.mock('$lib/toast', () => ({ showToast: mocks.showToast }));
 
 describe('model Safe test result formatting', () => {
@@ -169,8 +170,12 @@ describe('Models Safe test UI', () => {
     mocks.post.mockImplementation(() => new Promise(resolve => pending.push(resolve)));
 
     render(ModelsPage);
-    expect(await screen.findByText('Account One')).not.toBeNull();
-    expect(screen.getByText('Account Two')).not.toBeNull();
+    // The account name now appears twice by design: once on the model card
+    // (account field) and once as the header of that provider's "Model
+    // selection" panel. This test only cares that both accounts rendered, so it
+    // asserts presence per account rather than global uniqueness.
+    expect((await screen.findAllByText('Account One')).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByText('Account Two').length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByText('shared-model')).toHaveLength(2);
 
     const buttons = screen.getAllByRole('button', { name: 'Safe test' });
