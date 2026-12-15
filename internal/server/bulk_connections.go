@@ -208,7 +208,7 @@ func (s *Server) executeSingleConnTest(c connToTest) BulkTestItemResult {
 	// probe /alpha/generate with the translated body instead.
 	if c.format == "commandcode" {
 		ccAlphaTestMu.Lock()
-		alphaStatus, alphaBody, alphaErr := pingChatAlpha(c.baseURL, key)
+		alphaStatus, alphaBody, alphaErr := pingChatAlpha(c.baseURL, key, commandCodeCLIVersion(s.db.GetSetting))
 		ccAlphaTestMu.Unlock()
 		latencyMs := time.Since(start).Milliseconds()
 		if alphaErr == nil && alphaStatus >= 200 && alphaStatus < 300 {

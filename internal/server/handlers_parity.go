@@ -120,6 +120,18 @@ func (s *Server) handleProviders(w http.ResponseWriter, r *http.Request) {
 	s.handleGetConnections(w, r)
 }
 
+// commandCodeAlphaPresetExtraHeaders is the extra_headers blob stored on new
+// connections created from the CommandCode (Alpha) preset. It carries only the
+// stable parts of the wire identity; the version is deliberately absent so a
+// connection created today cannot pin a version that upstream retires later
+// (the stored blob used to say 0.26.25, which made every preset-created
+// connection dead the moment upstream raised the floor). The proxy overrides
+// these values per request from the live setting, so the stored blob is
+// documentation plus a sane starting point, never an authority.
+func commandCodeAlphaPresetExtraHeaders() string {
+	return `{"x-cli-environment":"` + commandCodeCLIEnvironment + `","x-cli-surface":"` + commandCodeCLISurface + `"}`
+}
+
 func providerPresets() []map[string]any {
 	return []map[string]any{
 		{"id": "openai", "name": "OpenAI", "description": "GPT-4o, GPT-4.1, o3-mini, o4-mini", "website": "https://openai.com", "category": "major", "baseUrl": "https://api.openai.com/v1", "format": "openai", "chatPath": "/chat/completions", "modelsPath": "/models", "authHeader": "Authorization", "authPrefix": "Bearer "},
@@ -135,7 +147,7 @@ func providerPresets() []map[string]any {
 		{"id": "cerebras", "name": "Cerebras", "description": "Fastest inference: Llama 3.3 70B", "website": "https://cerebras.ai", "category": "inference", "baseUrl": "https://api.cerebras.ai/v1", "format": "openai", "chatPath": "/chat/completions", "modelsPath": "/models", "authHeader": "Authorization", "authPrefix": "Bearer "},
 		{"id": "nvidia-nim", "name": "NVIDIA NIM", "description": "NVIDIA-optimized: Llama, Nemotron", "website": "https://build.nvidia.com", "category": "inference", "baseUrl": "https://integrate.api.nvidia.com/v1", "format": "openai", "chatPath": "/chat/completions", "modelsPath": "/models", "authHeader": "Authorization", "authPrefix": "Bearer "},
 		{"id": "commandcode", "name": "CommandCode (API Key)", "description": "CommandCode paid API key", "website": "https://commandcode.ai", "category": "chinese", "baseUrl": "https://api.commandcode.ai", "format": "commandcode", "chatPath": "/v1/chat/completions", "modelsPath": "", "authHeader": "Authorization", "authPrefix": "Bearer "},
-		{"id": "commandcode-alpha", "name": "CommandCode (Alpha)", "description": "Free alpha — token from cmd auth token", "website": "https://commandcode.ai", "category": "chinese", "baseUrl": "https://api.commandcode.ai", "format": "commandcode", "chatPath": "/alpha/generate", "modelsPath": "/provider/v1/models", "authHeader": "Authorization", "authPrefix": "Bearer ", "extraHeaders": `{"x-cli-environment":"cli","x-cli-version":"0.26.25"}`},
+		{"id": "commandcode-alpha", "name": "CommandCode (Alpha)", "description": "Free alpha — token from cmd auth token", "website": "https://commandcode.ai", "category": "chinese", "baseUrl": "https://api.commandcode.ai", "format": "commandcode", "chatPath": "/alpha/generate", "modelsPath": "/provider/v1/models", "authHeader": "Authorization", "authPrefix": "Bearer ", "extraHeaders": commandCodeAlphaPresetExtraHeaders()},
 		{"id": "glm-cn", "name": "GLM / Zhipu AI", "description": "GLM-4, CogView, CodeGeeX", "website": "https://bigmodel.cn", "category": "chinese", "baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4", "format": "openai", "chatPath": "/chat/completions", "modelsPath": "/models", "authHeader": "Authorization", "authPrefix": "Bearer "},
 		{"id": "kimi", "name": "Kimi / Moonshot", "description": "Kimi K2, Moonshot-v1 (128K)", "website": "https://kimi.moonshot.cn", "category": "chinese", "baseUrl": "https://api.moonshot.cn/v1", "format": "openai", "chatPath": "/chat/completions", "modelsPath": "/models", "authHeader": "Authorization", "authPrefix": "Bearer "},
 		{"id": "minimax", "name": "MiniMax", "description": "MiniMax M2.7, abab6.5", "website": "https://minimaxi.com", "category": "chinese", "baseUrl": "https://api.minimaxi.com/v1", "format": "openai", "chatPath": "/chat/completions", "modelsPath": "/models", "authHeader": "Authorization", "authPrefix": "Bearer "},
@@ -377,9 +389,14 @@ func pingChat(base, key, h, prefix string) (int, []byte, error) {
 
 // pingChatAlpha tests a CommandCode Alpha connection by sending a minimal
 // chat request to /alpha/generate (format=commandcode). Alpha only supports
-// streaming SSE and needs a valid UUID threadId plus the version header, so a
+// streaming SSE and needs a valid UUID threadId plus a version header, so a
 // plain OpenAI chat ping would 404/400. Returns (status, firstSSEEvents, err).
-func pingChatAlpha(base, key string) (int, []byte, error) {
+//
+// version is the CLI version to advertise. It is passed in rather than read
+// here so the probe and the live proxy path can never disagree: when they did
+// (probe at 0.26.25, upstream floor 1.96.0) every CC connection reported a
+// green Test button while all real traffic got 403 upgrade_required.
+func pingChatAlpha(base, key, version string) (int, []byte, error) {
 	if base == "" {
 		return 0, nil, fmt.Errorf("base_url required")
 	}
@@ -398,15 +415,13 @@ func pingChatAlpha(base, key string) (int, []byte, error) {
 		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("x-command-code-version", "0.26.25")
-	req.Header.Set("x-cli-environment", "cli")
-	req.Header.Set("x-cli-version", "0.26.25")
-	// Alpha is SSE-only; match a real CLI/browser client so upstream WAF
-	// doesn't treat the probe as a bot and return 403 HTML.
-	req.Header.Set("User-Agent", "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0 Safari/537.36")
+	// Same wire identity the live path uses. This is what makes the Test
+	// button's verdict meaningful: a probe that sends different headers than
+	// the proxy tests a different door than the one traffic goes through.
+	applyCommandCodeWireHeaders(req.Header, version)
 	req.Header.Set("Accept", "text/event-stream")
 
-	c := &http.Client{Timeout: 30 * time.Second}
+	c := &http.Client{Timeout: commandCodeProbeTimeout}
 	resp, err := c.Do(req)
 	if err != nil {
 		return 0, nil, err
@@ -544,7 +559,7 @@ func (s *Server) handleConnectionTest(w http.ResponseWriter, r *http.Request) {
 	// OpenAI-style chat on /v1/chat/completions — probe /alpha/generate with
 	// the translated body instead of the generic fetchModels path.
 	if formatFromDB == "commandcode" {
-		alphaStatus, alphaBody, alphaErr := pingChatAlpha(base, key)
+		alphaStatus, alphaBody, alphaErr := pingChatAlpha(base, key, commandCodeCLIVersion(s.db.GetSetting))
 		latency := time.Since(start).Milliseconds()
 		if alphaErr != nil {
 			e := errfmt.FromNetworkError(alphaErr)
@@ -562,9 +577,13 @@ func (s *Server) handleConnectionTest(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		e := errfmt.FromStatus(alphaStatus, alphaBody, fmt.Sprintf("CommandCode Alpha status %d", alphaStatus))
-		errfmt.Write(w, http.StatusBadGateway, e, nil, map[string]any{
+		extra := map[string]any{
 			"success": false, "latency_ms": latency, "hint": errfmt.HintForMessage(e.Message),
-		})
+		}
+		if ccHint := commandCodeFailureHint(alphaBody); ccHint != "" {
+			extra["hint"] = ccHint
+		}
+		errfmt.Write(w, http.StatusBadGateway, e, nil, extra)
 		return
 	}
 
@@ -743,7 +762,7 @@ func (s *Server) testModelOnce(conn *Connection, modelID string) map[string]any 
 	// rather than the standard OpenAI /v1/chat/completions route.
 	if conn.Format == "commandcode" {
 		ccAlphaTestMu.Lock()
-		alphaStatus, alphaBody, alphaErr := pingChatAlpha(conn.BaseURL, key)
+		alphaStatus, alphaBody, alphaErr := pingChatAlpha(conn.BaseURL, key, commandCodeCLIVersion(s.db.GetSetting))
 		ccAlphaTestMu.Unlock()
 		latency := time.Since(start).Milliseconds()
 		if alphaErr != nil {
@@ -752,11 +771,19 @@ func (s *Server) testModelOnce(conn *Connection, modelID string) map[string]any 
 		bodyStr := truncateBody(alphaBody, 400)
 		status := classifyModelTestStatus(alphaStatus, bodyStr)
 		if alphaStatus < 200 || alphaStatus >= 300 {
-			return map[string]any{
+			// Name the actual gate when it is one of the two known CC refusals:
+			// a version-floor or harness rejection reads like a dead credential
+			// and sends the operator off rotating a working key.
+			hint := commandCodeFailureHint(alphaBody)
+			resp := map[string]any{
 				"success": false, "status": status, "latency_ms": latency,
 				"http_status": alphaStatus, "message": fmt.Sprintf("upstream status %d", alphaStatus),
 				"body": bodyStr,
 			}
+			if hint != "" {
+				resp["hint"] = hint
+			}
+			return resp
 		}
 		return map[string]any{
 			"success": true, "status": "ok", "latency_ms": latency,

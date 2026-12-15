@@ -1228,6 +1228,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, fmt.Sprintf(`{"error":"failed to set %s"}`, k), http.StatusInternalServerError)
 			return
 		}
+		// The CommandCode CLI version is read from the hot proxy path, which
+		// caches it to avoid a SQLite hit per request. Prime that cache on write
+		// so raising the version takes effect on the very next request rather
+		// than after the cache TTL.
+		if k == commandCodeVersionSettingKey {
+			setCommandCodeCLIVersion(v)
+		}
 	}
 
 	w.Header().Set("Content-Type", "application/json")

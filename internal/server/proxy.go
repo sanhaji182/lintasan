@@ -2073,11 +2073,13 @@ func (p *ProxyHandler) doUpstream(r *http.Request, conn *Connection, body []byte
 	if xcc := r.Header.Get("X-Command-Code-Version"); xcc != "" {
 		upReq.Header.Set("X-Command-Code-Version", xcc)
 	}
-	// CommandCode Alpha requires version and CLI headers
+	// CommandCode Alpha wire identity. Both the CLI version floor and the
+	// harness User-Agent are enforced upstream; a wrong value in either is a
+	// 403 that reads like an auth/plan failure. See commandcode_wire.go for
+	// the measured contract. The version is read per request so an operator can
+	// raise it from the dashboard without a restart.
 	if conn.Format == "commandcode" {
-		upReq.Header.Set("x-command-code-version", "0.26.25")
-		upReq.Header.Set("x-cli-environment", "cli")
-		upReq.Header.Set("User-Agent", "command-code/0.26.25 linux-x64")
+		applyCommandCodeWireHeaders(upReq.Header, commandCodeCLIVersion(p.db.GetSetting))
 	}
 	// OpenCode Zen is fail-closed behind opencode_zen_enabled. When on, apply
 	// the CLI fingerprint headers + built-in tools that the upstream requires;

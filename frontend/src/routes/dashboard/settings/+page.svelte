@@ -112,7 +112,12 @@
             const parsedVal = JSON.parse(value);
             parsed[key] = parsedVal;
           } catch {
-            if (key === 'oauth_ide_enabled' || key === 'responses_api_enabled') {
+            if (key === 'commandcode_cli_version') {
+              // A dotted version ("1.96.2") must stay a string: JSON.parse would
+              // either throw (caught above) or, for a value like "1.96", silently
+              // become a float and be re-saved as "1.96".
+              parsed[key] = value;
+            } else if (key === 'oauth_ide_enabled' || key === 'responses_api_enabled') {
               parsed[key] = value === 'true' || value === '1';
             } else {
               parsed[key] = value;
@@ -135,6 +140,7 @@
         cors_enabled: true,
         oauth_ide_enabled: false,
         responses_api_enabled: false,
+        commandcode_cli_version: '1.96.2',
         ...parsed
       };
     } catch (e: any) {
@@ -202,7 +208,8 @@
       rate_limit_enabled: false,
       cors_enabled: true,
       oauth_ide_enabled: false,
-      responses_api_enabled: false
+      responses_api_enabled: false,
+      commandcode_cli_version: '1.96.2'
     };
   }
 </script>
@@ -443,6 +450,35 @@
               <div class="toggle-thumb"></div>
             </div>
           </button>
+        </div>
+
+        <!-- CommandCode CLI version -->
+        <div class="setting-row column">
+          <label
+            for="setting-commandcode-cli-version"
+            style="font-size: 13px; font-weight: 500; color: var(--color-fg-0); margin-bottom: 4px;"
+          >
+            <div class="flex items-center gap-2">
+              <KeyRound size={14} style="color: #7c3aed;" />
+              CommandCode CLI Version
+            </div>
+          </label>
+          <span style="font-size: 12px; color: var(--color-fg-3); margin-bottom: 8px;">
+            Version advertised to CommandCode as <code>x-command-code-version</code>.
+            The $1 Go plan refuses calls below its current floor (403 <code>upgrade_required</code>),
+            so raise this when connections start failing with "no longer supported".
+            Takes effect on the next request — no restart. Env override: <code>LINTASAN_COMMANDCODE_CLI_VERSION</code>.
+          </span>
+          <input
+            id="setting-commandcode-cli-version"
+            class="input-field"
+            type="text"
+            autocomplete="off"
+            spellcheck="false"
+            placeholder="1.96.2"
+            bind:value={settings.commandcode_cli_version}
+            style="max-width: 200px;"
+          />
         </div>
       </div>
     </div>
