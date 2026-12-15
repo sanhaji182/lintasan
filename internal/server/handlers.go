@@ -277,7 +277,7 @@ func (s *Server) handleModelsCatalog(w http.ResponseWriter, r *http.Request) {
 
 // Connections CRUD
 func (s *Server) handleGetConnections(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Conn().Query(`SELECT id, name, base_url, api_key, COALESCE(oauth_provider,''), format, is_active, priority, models_count, created_at, COALESCE(pool_id,''), COALESCE(chat_path,''), COALESCE(provider_kind,'llm') FROM connections ORDER BY provider_kind, priority DESC, created_at DESC`)
+	rows, err := s.db.Conn().Query(`SELECT id, name, base_url, api_key, COALESCE(oauth_provider,''), format, is_active, priority, models_count, created_at, COALESCE(pool_id,''), COALESCE(chat_path,''), COALESCE(provider_kind,'llm'), COALESCE(subscription_ends_at,''), credit_limit_hits FROM connections ORDER BY provider_kind, priority DESC, created_at DESC`)
 	if err != nil {
 		http.Error(w, `{"error":"failed to query connections"}`, http.StatusInternalServerError)
 		return
@@ -302,14 +302,20 @@ func (s *Server) handleGetConnections(w http.ResponseWriter, r *http.Request) {
 		CredentialConfigured bool   `json:"credential_configured,omitempty"`
 		CredentialMasked     string `json:"credential_masked,omitempty"`
 		SupportsStreaming    bool   `json:"supports_streaming"`
-		LongRunning          bool   `json:"long_running,omitempty"`
-		ProjectScoped        bool   `json:"project_scoped,omitempty"`
+		// SubscriptionEndsAt / CreditLimitHits are EVIDENCE for the operator, not
+		// routing gates: the router reorders on the former and backs off on the
+		// latter, but nothing here disables an account. Deciding to disable one
+		// stays a human act through is_active.
+		SubscriptionEndsAt string `json:"subscription_ends_at,omitempty"`
+		CreditLimitHits    int    `json:"credit_limit_hits,omitempty"`
+		LongRunning        bool   `json:"long_running,omitempty"`
+		ProjectScoped      bool   `json:"project_scoped,omitempty"`
 	}
 
 	var conns []ConnResponse
 	for rows.Next() {
 		var c ConnResponse
-		if err := rows.Scan(&c.ID, &c.Name, &c.BaseURL, &c.APIKey, &c.OAuthProvider, &c.Format, &c.IsActive, &c.Priority, &c.ModelsCount, &c.CreatedAt, &c.PoolID, &c.ChatPath, &c.ProviderKind); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.BaseURL, &c.APIKey, &c.OAuthProvider, &c.Format, &c.IsActive, &c.Priority, &c.ModelsCount, &c.CreatedAt, &c.PoolID, &c.ChatPath, &c.ProviderKind, &c.SubscriptionEndsAt, &c.CreditLimitHits); err != nil {
 			continue
 		}
 		c.SupportsStreaming = true
@@ -1235,6 +1241,9 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		if k == commandCodeVersionSettingKey {
 			setCommandCodeCLIVersion(v)
 		}
+		// The expiry rotation (subscriptionRotationSettingKey) needs no priming:
+		// subscriptionRotationEnabled() reads it live on every request, so a
+		// dashboard toggle applies immediately with no restart.
 	}
 
 	w.Header().Set("Content-Type", "application/json")

@@ -117,7 +117,7 @@
               // either throw (caught above) or, for a value like "1.96", silently
               // become a float and be re-saved as "1.96".
               parsed[key] = value;
-            } else if (key === 'oauth_ide_enabled' || key === 'responses_api_enabled') {
+            } else if (key === 'oauth_ide_enabled' || key === 'responses_api_enabled' || key === 'subscription_rotation_enabled') {
               parsed[key] = value === 'true' || value === '1';
             } else {
               parsed[key] = value;
@@ -141,6 +141,9 @@
         oauth_ide_enabled: false,
         responses_api_enabled: false,
         commandcode_cli_version: '1.96.2',
+        // Default ON, matching the backend default: spending the allowance that
+        // expires soonest is strictly better than ignoring expiry.
+        subscription_rotation_enabled: true,
         ...parsed
       };
     } catch (e: any) {
@@ -209,7 +212,8 @@
       cors_enabled: true,
       oauth_ide_enabled: false,
       responses_api_enabled: false,
-      commandcode_cli_version: '1.96.2'
+      commandcode_cli_version: '1.96.2',
+      subscription_rotation_enabled: true
     };
   }
 </script>
@@ -445,6 +449,34 @@
             aria-label={`Codex Responses API: ${(settings.responses_api_enabled ?? false) ? 'enabled' : 'disabled'}`}
             title={`Codex Responses API ${(settings.responses_api_enabled ?? false) ? 'enabled' : 'disabled'}`}
             onclick={() => settings.responses_api_enabled = !(settings.responses_api_enabled ?? false)}
+          >
+            <div class="toggle-track">
+              <div class="toggle-thumb"></div>
+            </div>
+          </button>
+        </div>
+
+        <!-- Spend-expiring-first rotation -->
+        <div class="setting-row">
+          <div class="setting-info">
+            <div class="flex items-center gap-2">
+              <Gauge size={14} style="color: #7c3aed;" />
+              <span style="font-size: 13px; font-weight: 500; color: var(--color-fg-0);">Spend expiry soonest first</span>
+            </div>
+            <span style="font-size: 12px; color: var(--color-fg-3);">
+              Rotate across the accounts serving a model so the subscription expiring
+              soonest is used first — leftover allowance is lost when the period ends.
+              Reorders accounts only: it never disables one, and credit stops / circuit
+              breakers still own the decision to skip an account. Accounts with no known
+              period end rank last and keep priority order. No restart.
+            </span>
+          </div>
+          <button
+            class="toggle-btn"
+            class:active={settings.subscription_rotation_enabled ?? true}
+            aria-label={`Spend expiry soonest first: ${(settings.subscription_rotation_enabled ?? true) ? 'enabled' : 'disabled'}`}
+            title={`Spend expiry soonest first ${(settings.subscription_rotation_enabled ?? true) ? 'enabled' : 'disabled'}`}
+            onclick={() => settings.subscription_rotation_enabled = !(settings.subscription_rotation_enabled ?? true)}
           >
             <div class="toggle-track">
               <div class="toggle-thumb"></div>

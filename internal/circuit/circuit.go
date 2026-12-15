@@ -183,6 +183,23 @@ func (b *Breaker) Failures() int {
 	return b.failures
 }
 
+// Trip opens the breaker immediately, without waiting for the failure threshold.
+//
+// The threshold exists to absorb TRANSIENT failures: one 503 or a dropped
+// connection says nothing, three in a row does. Some refusals are not transient
+// at all — a spent account ("insufficient credits"), a revoked key, a plan gate —
+// and those answer identically forever until a human intervenes. Making the proxy
+// spend three requests discovering that is three wasted calls per account per
+// cooldown, every time the breaker re-closes.
+func (b *Breaker) Trip() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.state = StateOpen
+	b.failures = b.threshold
+	b.halfOpenCount = 0
+	b.lastFailure = time.Now()
+}
+
 // Reset returns the breaker to its initial Closed state, clearing all counters.
 func (b *Breaker) Reset() {
 	b.mu.Lock()
