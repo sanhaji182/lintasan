@@ -309,6 +309,15 @@ func (d *DB) migrate() error {
 		`ALTER TABLE connections ADD COLUMN last_error_at TEXT DEFAULT NULL`,
 		`ALTER TABLE connections ADD COLUMN last_error_model TEXT DEFAULT NULL`,
 		`ALTER TABLE connections ADD COLUMN credit_limit_hits INTEGER NOT NULL DEFAULT 0`,
+		// Subscription period end, as reported by the provider's own billing
+		// endpoint (CommandCode: /alpha/billing/subscriptions →
+		// data.currentPeriodEnd). Stored so routing can spend an account whose
+		// allowance expires FIRST before an account that keeps its allowance for
+		// another three weeks — unused quota on an expiring account is lost
+		// quota. NULL means "provider does not report a period" and the rotation
+		// policy leaves that account in its normal priority order.
+		`ALTER TABLE connections ADD COLUMN subscription_ends_at TEXT DEFAULT NULL`,
+		`ALTER TABLE connections ADD COLUMN subscription_checked_at TEXT DEFAULT NULL`,
 		// Performance indexes for analytics, usage, cache expiry, audit, and webhooks.
 		`CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider)`,
 		`CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)`,

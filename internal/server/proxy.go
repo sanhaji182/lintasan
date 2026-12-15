@@ -294,6 +294,11 @@ type Connection struct {
 	ProviderKind  string `json:"provider_kind"`
 	TargetModel   string `json:"target_model,omitempty"`
 
+	// SubscriptionEndsAt is the provider-reported end of the current billing
+	// period. Zero when the provider does not report one. Informational for
+	// routing order only — see subscription_rotation.go.
+	SubscriptionEndsAt time.Time `json:"subscription_ends_at,omitempty"`
+
 	// oauthSessionID identifies the resolved account on this per-request copy.
 	// It is never persisted or serialized; 401/403 handling uses it to attribute
 	// the rejection to the exact OAuth account that produced it.
@@ -866,6 +871,20 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		candidates = p.reorderCandidatesForTask(candidates, taskClass, routeProfile)
 	}
 
+	// Spend-expiring-first rotation. Applied AFTER the load-balancer pick and the
+	// task-class reorder so it re-weights them rather than being overwritten by
+	// them, and BEFORE the breaker walk so the ordering is what the request loop
+	// actually iterates. It only reorders — every candidate stays available.
+	candidates = p.orderCandidatesByExpiry(candidates)
+
+	// Record what the router considered the primary account. Re-resolution on a
+	// backoff retry pass replaces the candidate list, and without this the widened
+	// list from resolveRoute would come back and be appended a second time.
+	primaryCandidateID := ""
+	if len(candidates) > 0 {
+		primaryCandidateID = candidates[0].ID
+	}
+
 	// F2.3 capability shadow routing (observe-only, flag-gated, default OFF).
 	// When enabled, evaluate whether each candidate would satisfy the request's
 	// required capabilities and RECORD the result. This NEVER mutates, reorders,
@@ -1029,6 +1048,30 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 	}
 
+	// Widen to the other accounts serving this model, applied AFTER the hedge
+	// decision.
+	//
+	// Two invariants this must respect, both pinned by existing tests:
+	//
+	//  1. A COMBO is an explicit pin. When comboName != "" the operator chose that
+	//     exact provider/model (or provider scope); widening would let a pinned
+	//     route silently answer from an account it was never pinned to, which
+	//     breaks the pin's meaning and its cost model. This is the same rule the
+	//     401/403 failover path already follows.
+	//  2. Widening before shouldHedge() makes plain model routes multi-candidate,
+	//     so the hedge fires on routes that never hedged and bills two accounts
+	//     per completion (measured on staging). Hence: after the hedge decision.
+	//
+	// This is NOT gated on subscription_rotation_enabled. Availability and order
+	// are different questions: the setting chooses WHICH account to spend first,
+	// it must never decide whether a fallback account exists at all. Gating both
+	// on one flag produced a real regression — with rotation off, a spent primary
+	// was tripped by the credit classifier and, having no sibling candidate, the
+	// route answered 503 for every later request (reproduced on staging).
+	if comboName == "" && !p.shouldHedge(stream, directMode, candidates) {
+		candidates = p.widenCandidatesForRotation(candidates, resolvedModel)
+	}
+
 	var lastErr string
 	var lastStatusCode int
 
@@ -1085,10 +1128,26 @@ retryPass:
 				break retryPass
 			}
 			_ = freshModel
-			// Replace, not append: the previous pass already walked every old
-			// candidate. Keeping them would duplicate attempts and waste the
-			// pass on accounts that are still queued.
-			candidates = fresh
+			// Take only the PRIMARY account from the fresh resolution.
+			//
+			// resolveRoute now widens to every account serving the model (that is
+			// what makes expiry rotation possible), but the loop below widens again
+			// on failure via findAlternateConnectionsForModel using the ids it has
+			// already tried. Adopting the whole fresh list would double every
+			// candidate: the widened copy iterated once here, then the same accounts
+			// appended again when the last one fails. Restoring just the primary
+			// keeps the invariant "candidates holds what this pass will try" and
+			// leaves account discovery to the path that tracks tried ids.
+			narrowed := fresh[:1]
+			if primaryCandidateID != "" {
+				for _, c := range fresh {
+					if c.ID == primaryCandidateID {
+						narrowed = []*Connection{c}
+						break
+					}
+				}
+			}
+			candidates = narrowed
 		}
 		// NOTE: index loop, not "for i, conn := range candidates". The range form
 		// evaluates len(candidates) ONCE at loop start, so appending a candidate
@@ -1299,20 +1358,75 @@ retryPass:
 
 			lastStatusCode = resp.StatusCode
 
-			// On 4xx/5xx errors (e.g. 400 insufficient credits, 402, 404, 5xx) with more candidates: fallback
-			if resp.StatusCode >= 400 && resp.StatusCode != 429 && resp.StatusCode != 401 && resp.StatusCode != 403 && i < len(candidates)-1 {
+			// On 4xx/5xx errors (e.g. 400 insufficient credits, 402, 404, 5xx):
+			// fallback when there is another candidate, or when the classifier
+			// says this failure is worth failing over from.
+			//
+			// The status list used to be the whole policy: 429/401/403 were
+			// excluded here and handled by their own blocks below, everything
+			// else fell through to the success path. That made a spent account
+			// terminal — CommandCode answers a spent account with HTTP 400
+			// "insufficient credits", which is not in the excluded set, so it
+			// skipped this block AND (because a plain model route yields exactly
+			// one candidate) failed `i < len(candidates)-1`, then passed the
+			// upstream's 400 body straight to the client. The account was never
+			// cooled down either, so the next request picked it again: two spent
+			// accounts out of five made every request on that model fail while
+			// three healthy accounts sat idle.
+			//
+			// The classifier is now consulted for the statuses that have no
+			// dedicated block, so a body saying "insufficient credits" (or any
+			// other STOP-class wording) fails over even with a single candidate.
+			if resp.StatusCode >= 400 && resp.StatusCode != 429 && resp.StatusCode != 401 && resp.StatusCode != 403 {
 				b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 				resp.Body.Close()
 				lastErr = string(b)
-				breaker.Failure()
-				p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
-				p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
-				if p.fb != nil {
-					if should, reason := fallback.ShouldTriggerFallback(resp.StatusCode, false, false); should {
-						p.fb.RecordEvent(candidateModel, "", reason, resp.StatusCode)
+				cls := lb.ClassifyUpstreamError(conn.Format, resp.StatusCode, lastErr, 0)
+				if i < len(candidates)-1 || cls.ShouldFallback {
+					if cls.ShouldFallback && !cls.Backoff {
+						breaker.Failure()
+					} else if cls.ShouldFallback {
+						// Deterministic stop-class (spent account, plan gate): the
+						// same answer will come back on the next request, so open
+						// the breaker instead of spending two more calls to learn it.
+						breaker.Trip()
+					} else {
+						breaker.Failure()
 					}
+					// Attribute the stop to the account so it sits out its
+					// cooldown instead of being handed the next request. Without
+					// this the failover works once per request and the dead
+					// account is picked again immediately.
+					if cls.ShouldFallback {
+						p.recordMultiAccountResultClassified(conn.PoolID, poolAccountID, false, true, lastErr)
+					} else {
+						p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
+					}
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					if p.fb != nil {
+						if should, reason := fallback.ShouldTriggerFallback(resp.StatusCode, false, false); should {
+							p.fb.RecordEvent(candidateModel, "", reason, resp.StatusCode)
+						}
+					}
+					// Widen with other accounts serving this model when this was
+					// the last candidate. B: the 401/403 path has always done
+					// this; a 400-class account stop needs the same reach or a
+					// single candidate means no failover at all.
+					if i >= len(candidates)-1 && comboName == "" {
+						tried := make([]string, 0, len(candidates))
+						for _, c := range candidates {
+							tried = append(tried, c.ID)
+						}
+						if alternates := p.findAlternateConnectionsForModel(candidateModel, tried); len(alternates) > 0 {
+							candidates = append(candidates, alternates...)
+						}
+					}
+					continue
 				}
-				continue
+				// Classifier declined and this is the only candidate: not a
+				// failover-class failure, so keep the original behaviour and let
+				// the response flow through unchanged.
+				resp.Body = io.NopCloser(bytes.NewReader(b))
 			}
 
 			// On 429: circuit breaker + fallback
@@ -2073,11 +2187,13 @@ func (p *ProxyHandler) doUpstream(r *http.Request, conn *Connection, body []byte
 	if xcc := r.Header.Get("X-Command-Code-Version"); xcc != "" {
 		upReq.Header.Set("X-Command-Code-Version", xcc)
 	}
-	// CommandCode Alpha requires version and CLI headers
+	// CommandCode Alpha wire identity. Both the CLI version floor and the
+	// harness User-Agent are enforced upstream; a wrong value in either is a
+	// 403 that reads like an auth/plan failure. See commandcode_wire.go for
+	// the measured contract. The version is read per request so an operator can
+	// raise it from the dashboard without a restart.
 	if conn.Format == "commandcode" {
-		upReq.Header.Set("x-command-code-version", "0.26.25")
-		upReq.Header.Set("x-cli-environment", "cli")
-		upReq.Header.Set("User-Agent", "command-code/0.26.25 linux-x64")
+		applyCommandCodeWireHeaders(upReq.Header, commandCodeCLIVersion(p.db.GetSetting))
 	}
 	// OpenCode Zen is fail-closed behind opencode_zen_enabled. When on, apply
 	// the CLI fingerprint headers + built-in tools that the upstream requires;
@@ -2678,6 +2794,13 @@ func (p *ProxyHandler) resolveRoute(model string) ([]*Connection, string, string
 	candidates = p.appendModelFallbacks(candidates, model)
 	// Deduplicate by pool: keep only one connection per pool_id
 	candidates = p.dedupCandidatesByPool(candidates)
+
+	// Spend-expiring-first, applied here so every caller of resolveRoute sees the
+	// router's intended ORDER. Widening to the other accounts serving the model is
+	// deliberately NOT done here: it happens in the request path after the hedge
+	// decision (see widenCandidatesForRotation), because a multi-candidate list at
+	// this point would make plain model routes hedge and bill two accounts.
+	candidates = p.orderCandidatesByExpiry(candidates)
 	return candidates, model, "", nil
 }
 
@@ -3181,9 +3304,49 @@ func isSyntheticOrMotivationalResponse(body []byte) bool {
 	return false
 }
 
+// widenCandidatesForRotation adds the other accounts serving this model so the
+// expiry rotation has something to rotate over, and so a spent account can fail
+// over to a healthy one on the same provider.
+//
+// Why it lives in the request path instead of resolveRoute: resolveRoute runs
+// BEFORE the hedge decision, so widening there made plain model routes
+// multi-candidate and the hedge fired on them — two billed upstream calls per
+// completion (measured on staging). This is called after hedging has been decided,
+// and only when hedging is off for this request.
+func (p *ProxyHandler) widenCandidatesForRotation(candidates []*Connection, model string) []*Connection {
+	if len(candidates) == 0 {
+		return candidates
+	}
+	tried := make([]string, 0, len(candidates))
+	seen := make(map[string]bool, len(candidates))
+	for _, c := range candidates {
+		if c == nil {
+			continue
+		}
+		tried = append(tried, c.ID)
+		seen[c.ID] = true
+	}
+	others := p.findAlternateConnectionsForModel(model, tried)
+	if len(others) == 0 {
+		return candidates
+	}
+	out := candidates
+	for _, c := range others {
+		if c == nil || seen[c.ID] {
+			continue
+		}
+		seen[c.ID] = true
+		out = append(out, c)
+	}
+	out = p.dedupCandidatesByPool(out)
+	// Re-apply the order: the appended accounts may expire sooner than the one the
+	// router originally picked, and the whole point is to spend them first.
+	return p.orderCandidatesByExpiry(out)
+}
+
 func (p *ProxyHandler) findConnectionForModel(model string) (*Connection, error) {
 	row := p.db.Conn().QueryRow(`
-		SELECT c.id, c.name, c.base_url, c.api_key, COALESCE(c.oauth_provider,''), c.format, c.chat_path, c.auth_header, c.auth_prefix, c.is_active, c.priority, COALESCE(c.pool_id,'')
+		SELECT c.id, c.name, c.base_url, c.api_key, COALESCE(c.oauth_provider,''), c.format, c.chat_path, c.auth_header, c.auth_prefix, c.is_active, c.priority, COALESCE(c.pool_id,''), COALESCE(c.subscription_ends_at,'')
 		FROM discovered_models m
 		JOIN connections c ON m.connection_id = c.id
 		WHERE m.model_id = ? AND m.is_active = 1 AND c.is_active = 1
@@ -3192,10 +3355,12 @@ func (p *ProxyHandler) findConnectionForModel(model string) (*Connection, error)
 	`, model)
 
 	var conn Connection
-	err := row.Scan(&conn.ID, &conn.Name, &conn.BaseURL, &conn.APIKey, &conn.OAuthProvider, &conn.Format, &conn.ChatPath, &conn.AuthHeader, &conn.AuthPrefix, &conn.IsActive, &conn.Priority, &conn.PoolID)
+	var subEnds string
+	err := row.Scan(&conn.ID, &conn.Name, &conn.BaseURL, &conn.APIKey, &conn.OAuthProvider, &conn.Format, &conn.ChatPath, &conn.AuthHeader, &conn.AuthPrefix, &conn.IsActive, &conn.Priority, &conn.PoolID, &subEnds)
 	if err != nil {
 		return nil, fmt.Errorf("model not found: %s", model)
 	}
+	conn.SubscriptionEndsAt = parseSubscriptionEnd(conn.ID, subEnds)
 	p.applyConnectionAuth(&conn)
 	return &conn, nil
 }
@@ -3216,9 +3381,11 @@ func (p *ProxyHandler) scanConnections(rows *sql.Rows) []*Connection {
 	var out []*Connection
 	for rows.Next() {
 		var conn Connection
-		if err := rows.Scan(&conn.ID, &conn.Name, &conn.BaseURL, &conn.APIKey, &conn.OAuthProvider, &conn.Format, &conn.ChatPath, &conn.AuthHeader, &conn.AuthPrefix, &conn.IsActive, &conn.Priority, &conn.PoolID); err != nil {
+		var subEnds string
+		if err := rows.Scan(&conn.ID, &conn.Name, &conn.BaseURL, &conn.APIKey, &conn.OAuthProvider, &conn.Format, &conn.ChatPath, &conn.AuthHeader, &conn.AuthPrefix, &conn.IsActive, &conn.Priority, &conn.PoolID, &subEnds); err != nil {
 			continue
 		}
+		conn.SubscriptionEndsAt = parseSubscriptionEnd(conn.ID, subEnds)
 		out = append(out, &conn)
 	}
 	// Release the only pooled connection before any per-connection auth lookup
@@ -3294,7 +3461,7 @@ func (p *ProxyHandler) findAlternateConnectionsForModel(model string, excludeIDs
 	}
 
 	rows, err := p.db.Conn().Query(`
-		SELECT c.id, c.name, c.base_url, c.api_key, COALESCE(c.oauth_provider,''), c.format, c.chat_path, c.auth_header, c.auth_prefix, c.is_active, c.priority, COALESCE(c.pool_id,'')
+		SELECT c.id, c.name, c.base_url, c.api_key, COALESCE(c.oauth_provider,''), c.format, c.chat_path, c.auth_header, c.auth_prefix, c.is_active, c.priority, COALESCE(c.pool_id,''), COALESCE(c.subscription_ends_at,'')
 		FROM discovered_models m
 		JOIN connections c ON m.connection_id = c.id
 		WHERE m.model_id = ? AND m.is_active = 1 AND c.is_active = 1`+exclude+`

@@ -66,6 +66,18 @@ var textRules = []ErrorRule{
 	{Text: "too many requests", Backoff: true},
 	{Text: "quota exceeded", Backoff: true},
 	{Text: "insufficient_quota", Backoff: true},
+	// Credit exhaustion is an ACCOUNT-LEVEL stop, not a request-level one, and
+	// upstreams word it several ways. CommandCode answers HTTP 400 with
+	// "You have insufficient credits to make this request"; OpenRouter and
+	// friends say "insufficient credits". Without these rules the classifier
+	// returned ShouldFallback=false for a 400 and the proxy passed a dead
+	// account's error straight through instead of trying the next account.
+	// Measured 2026-12-15: two of five CommandCode accounts were spent and every
+	// request died on the highest-priority one.
+	{Text: "insufficient credits", Backoff: true},
+	{Text: "insufficient credit", Backoff: true},
+	{Text: "no credit", Backoff: true},
+	{Text: "credits exhausted", Backoff: true},
 	{Text: "capacity", Backoff: true},
 	{Text: "overloaded", Backoff: true},
 	{Text: "resource_exhausted", Backoff: true},

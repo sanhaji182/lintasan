@@ -488,6 +488,11 @@
     hint?: string;
     latency_ms?: number;
     models_count?: number;
+    // Evidence for the expiry rotation: when this account's paid period ends,
+    // and how many times it has refused for credits. Informational — the
+    // operator decides what to do; nothing here disables the account.
+    subscription_ends_at?: string;
+    credit_limit_hits?: number;
     fallback?: string;
   } | null>(null);
   let testBounce = $state(false); // triggers bounce animation on Test button
@@ -2579,6 +2584,26 @@
                         <Cpu size={11} />
                         <span>{conn.models_count || 0} models</span>
                       </button>
+
+                      {#if conn.subscription_ends_at}
+                        {@const expDays = Math.ceil((new Date(conn.subscription_ends_at).getTime() - Date.now()) / 86400000)}
+                        <span
+                          class="badge"
+                          class:conn-expiry-soon={expDays <= 7}
+                          title="Subscription period ends {new Date(conn.subscription_ends_at).toLocaleDateString()} — {expDays} day(s) left. Spent first so the allowance is not wasted."
+                        >
+                          ⏳ {expDays}d
+                        </span>
+                      {/if}
+
+                      {#if (conn.credit_limit_hits ?? 0) > 0}
+                        <span
+                          class="badge conn-credit-hits"
+                          title="{conn.credit_limit_hits} refused request(s) for insufficient credits. The account is still active and in rotation — top it up or disable it yourself."
+                        >
+                          ⚠ {conn.credit_limit_hits} credit
+                        </span>
+                      {/if}
                     </div>
 
                     <!-- Explicit Test button & Active toggle per key -->
@@ -4378,6 +4403,23 @@
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  /* ── Expiry rotation evidence ──
+     Two badges that make the rotation legible: how long this account's paid
+     period has left, and how many requests it has refused for credits. Amber/red
+     only for the actionable case (<=7 days, or any refusal) so a healthy fleet
+     stays visually quiet. */
+  .conn-expiry-soon {
+    background: rgba(239, 68, 68, 0.1);
+    color: #dc2626;
+  }
+  .conn-credit-hits {
+    font-size: 10px;
+    padding: 1px 6px;
+    background: rgba(245, 158, 11, 0.12);
+    color: #b45309;
+    flex-shrink: 0;
+    cursor: help;
   }
   /* ── Balance detail strip (CommandCode structured data) ── */
   .conn-balance-detail {

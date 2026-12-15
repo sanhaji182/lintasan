@@ -29,22 +29,26 @@ type UsageStats struct {
 
 // BalanceInfo represents the credit/usage information from a provider.
 type BalanceInfo struct {
-	Balance       string       `json:"balance"`       // Current balance (e.g., "$95.20" or "9520 credits")
-	TotalUsed     string       `json:"total_used"`    // Total amount used
-	Currency      string       `json:"currency"`      // USD, credits, etc.
-	PlanType      string       `json:"plan_type"`     // prepaid, subscription, free, etc.
-	RateInfo      string       `json:"rate_info"`     // Legacy: flat rate info string (for non-CC providers)
-	ProviderType  string       `json:"provider_type"` // deepseek, openai, commandcode, etc.
-	UpdatedAt     string       `json:"updated_at"`    // When this info was fetched
-	Error         string       `json:"error,omitempty"` // Error message if fetch failed
-	RateWindows   []RateWindow `json:"rate_windows,omitempty"`
-	Usage         *UsageStats  `json:"usage,omitempty"`
-	BillingReset  string       `json:"billing_reset,omitempty"` // RFC3339 or short date
-	ExpiresAt     string       `json:"expires_at,omitempty"`
-	DaysRemaining int          `json:"days_remaining,omitempty"`
-	RemainingNum  float64      `json:"remaining_num,omitempty"`
-	CapNum        float64      `json:"cap_num,omitempty"`
-	UsedNum       float64      `json:"used_num,omitempty"`
+	Balance      string       `json:"balance"`         // Current balance (e.g., "$95.20" or "9520 credits")
+	TotalUsed    string       `json:"total_used"`      // Total amount used
+	Currency     string       `json:"currency"`        // USD, credits, etc.
+	PlanType     string       `json:"plan_type"`       // prepaid, subscription, free, etc.
+	RateInfo     string       `json:"rate_info"`       // Legacy: flat rate info string (for non-CC providers)
+	ProviderType string       `json:"provider_type"`   // deepseek, openai, commandcode, etc.
+	UpdatedAt    string       `json:"updated_at"`      // When this info was fetched
+	Error        string       `json:"error,omitempty"` // Error message if fetch failed
+	RateWindows  []RateWindow `json:"rate_windows,omitempty"`
+	Usage        *UsageStats  `json:"usage,omitempty"`
+	BillingReset string       `json:"billing_reset,omitempty"` // RFC3339 or short date
+	// SubscriptionEndsAt is the provider's own currentPeriodEnd (RFC3339). Set
+	// here so the connection-level caller can persist it for spend-expiring-first
+	// rotation; BillingReset stays the human-formatted string the UI shows.
+	SubscriptionEndsAt string  `json:"subscription_ends_at,omitempty"`
+	ExpiresAt          string  `json:"expires_at,omitempty"`
+	DaysRemaining      int     `json:"days_remaining,omitempty"`
+	RemainingNum       float64 `json:"remaining_num,omitempty"`
+	CapNum             float64 `json:"cap_num,omitempty"`
+	UsedNum            float64 `json:"used_num,omitempty"`
 }
 
 var commandCodePlanCaps = map[string]float64{
@@ -127,6 +131,14 @@ func (s *Server) handleGetConnectionBalance(w http.ResponseWriter, r *http.Reque
 	info := fetchProviderBalance(baseURL, apiKey, format)
 	info.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
 
+	// The single-connection endpoint must feed the rotation too. Persisting only in
+	// the bulk endpoint meant an operator who checked one connection's balance saw
+	// a period end that routing never learned — the dashboard and the router
+	// disagreed, and rotation silently had nothing to sort on.
+	if info.SubscriptionEndsAt != "" {
+		s.persistSubscriptionEnd(id, info.SubscriptionEndsAt)
+	}
+
 	// Cache result
 	balanceCache.Lock()
 	balanceCache.data[id] = cachedBalance{info: info, fetchedAt: time.Now()}
@@ -196,6 +208,13 @@ func (s *Server) handleGetAllBalances(w http.ResponseWriter, r *http.Request) {
 
 			info := fetchProviderBalance(conn.BaseURL, key, conn.Format)
 			info.UpdatedAt = time.Now().UTC().Format(time.RFC3339)
+
+			// Feed the spend-expiring-first rotation: this is the only place the
+			// provider's real billing period is observed, so persisting it here
+			// keeps routing data as fresh as the balance view the operator sees.
+			if info.SubscriptionEndsAt != "" {
+				s.persistSubscriptionEnd(conn.ID, info.SubscriptionEndsAt)
+			}
 
 			balanceCache.Lock()
 			balanceCache.data[conn.ID] = cachedBalance{info: info, fetchedAt: time.Now()}
@@ -294,6 +313,8 @@ func fetchCommandCodeBalance(apiKey string) BalanceInfo {
 					info.BillingReset = sub.Data.CurrentPeriodEnd
 					if t, err := time.Parse(time.RFC3339, sub.Data.CurrentPeriodEnd); err == nil {
 						info.RateInfo = "Resets " + t.Format("Jan 2")
+						info.SubscriptionEndsAt = sub.Data.CurrentPeriodEnd
+						info.DaysRemaining = int(time.Until(t).Hours() / 24)
 					}
 				}
 			}

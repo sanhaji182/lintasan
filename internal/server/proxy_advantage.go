@@ -1,9 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
 	"strconv"
@@ -11,6 +13,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/sanhaji182/lintasan-go/internal/lb"
 	"github.com/sanhaji182/lintasan-go/internal/mlrouter"
 )
 
@@ -491,7 +494,140 @@ func (p *ProxyHandler) shouldHedge(stream, directMode bool, candidates []*Connec
 	if stream || directMode || len(candidates) < 2 {
 		return false
 	}
+	// Widening candidates (spend-expiring-first rotation, 4xx failover) makes a
+	// plain model route multi-candidate for the first time. Hedging duplicates the
+	// upstream call — same tokens billed twice — so it must only fire when a
+	// sibling is genuinely interchangeable. Two conditions:
+	//
+	//  1. Both candidates must be HEALTHY. A tripped breaker means one side is a
+	//     known-dead account; racing it just bills the healthy one twice and
+	//     delays the answer by the stagger.
+	//  2. The route must be strategy-driven (load balanced), not a rotation
+	//     ordering. When rotation reorders the SAME model across accounts, the
+	//     correct behaviour is to try the soonest-expiring account and move on if
+	//     it refuses — not to pay for two accounts at once.
+	if !p.hedgeCandidatesInterchangeable(candidates) {
+		return false
+	}
 	return p.getSetting("hedged_requests_enabled", "true") == "true"
+}
+
+// hedgeCandidatesInterchangeable reports whether racing the first two candidates
+// is worth a second billed call.
+func (p *ProxyHandler) hedgeCandidatesInterchangeable(candidates []*Connection) bool {
+	if len(candidates) < 2 {
+		return false
+	}
+	for _, c := range candidates[:2] {
+		if c == nil {
+			return false
+		}
+		// A disabled or tripped account must not be raced: the race would bill the
+		// healthy sibling twice to discover what the breaker already knows.
+		if c.IsActive != 1 {
+			return false
+		}
+		if b := p.getBreaker(c.ID); b != nil && !b.Allow() {
+			return false
+		}
+	}
+	return true
+}
+
+// hedgeIsReject reports whether a hedged upstream result must be discarded in
+// favour of the sibling. It returns a short reason for logs, or "" to accept.
+//
+// THE BUG THIS REPLACES: the check used to be `status == 429 || status >= 500`,
+// so EVERY other non-2xx — including 400 — counted as a winning answer. A spent
+// CommandCode account replies 400 "insufficient credits" instantly, while a
+// healthy account takes a second to generate; the hedge therefore handed the
+// client the spent account's 400 and cancelled the account that was about to
+// answer. Widening candidates (spend-expiring-first rotation) made this path
+// reachable for ordinary model routes, which is how it surfaced.
+//
+// Accepting a non-2xx is still correct in one case: a genuine request error that
+// BOTH accounts would answer identically (malformed body). Those do not match a
+// stop-class rule, so they are accepted rather than retried forever.
+func hedgeIsReject(status int, body []byte) string {
+	if status == 429 {
+		return "429"
+	}
+	if status >= 500 {
+		return "5xx"
+	}
+	if status >= 400 {
+		// A stop-class 4xx (spent account, dead key, quota) is an ACCOUNT problem:
+		// the sibling candidate may still serve the request.
+		if cls := lb.ClassifyUpstreamError("", status, string(body), 0); cls.ShouldFallback {
+			return fmt.Sprintf("%d stop-class", status)
+		}
+	}
+	return ""
+}
+
+// recordHedgeRejection attributes a discarded hedged attempt to its connection.
+//
+// The hedge bypasses the candidate loop entirely on success, so without this a
+// stop-class rejection (spent account, dead key) was invisible: the account was
+// skipped for THIS request and then handed the next one, forever. Recording the
+// failure here is what makes the breaker and the provenance columns reflect what
+// actually happened upstream.
+func (p *ProxyHandler) recordHedgeRejection(conn *Connection, status int, body []byte) {
+	if p == nil || conn == nil {
+		return
+	}
+	// A stop-class refusal is deterministic: open the breaker now instead of
+	// burning two more requests to prove it.
+	p.getBreaker(conn.ID).Trip()
+	p.recordUpstreamStopProvenance(conn.ID, status, body)
+}
+
+// upstreamStopCode extracts the provider's own error code from a refusal body.
+// Informational only (provenance for the dashboard); returns "" when the body is
+// not the shape we know.
+func upstreamStopCode(body []byte) string {
+	var payload struct {
+		Error struct {
+			Code string `json:"code"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return ""
+	}
+	code := strings.TrimSpace(payload.Error.Code)
+	// Keep it short: this lands in a DB column shown in the UI.
+	if len(code) > 64 {
+		code = code[:64]
+	}
+	return code
+}
+
+// recordUpstreamStopProvenance persists WHY an account was stopped, using the
+// existing informational columns (last_error_code / last_error_at /
+// credit_limit_hits). Nothing routes on these — disabling an account stays a
+// human act through is_active — but without a record the dashboard cannot show
+// that an account is refusing traffic, and an operator has to read logs to learn
+// that two of five accounts are spent.
+func (p *ProxyHandler) recordUpstreamStopProvenance(connID string, status int, body []byte) {
+	if p == nil || connID == "" {
+		return
+	}
+	code := upstreamStopCode(body)
+	if code == "" {
+		code = fmt.Sprintf("HTTP %d", status)
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	// credit_limit_hits counts refusals that mean "this account has no allowance
+	// left" — the number an operator needs to notice a drying-up account.
+	if _, err := p.db.Conn().Exec(
+		`UPDATE connections
+		    SET last_error_code = ?, last_error_at = ?,
+		        credit_limit_hits = credit_limit_hits + 1
+		  WHERE id = ?`,
+		code, now, connID,
+	); err != nil {
+		return
+	}
 }
 
 // doHedgedUpstream races two candidates with a staggered launch. The returned
@@ -517,6 +653,16 @@ func (p *ProxyHandler) doHedgedUpstream(r *http.Request, candidates []*Connectio
 	launch := func(idx int, conn *Connection, delay time.Duration) {
 		go func() {
 			ctx := ctxs[idx]
+			// Honour the circuit breaker. doHedgedUpstream used to call doUpstream
+			// directly, so an account the breaker had already declared OPEN kept
+			// receiving traffic from this path — the candidate loop respected the
+			// breaker, the hedge did not. A tripped account was therefore retried on
+			// every single request, which is exactly what the breaker exists to
+			// prevent.
+			if b := p.getBreaker(conn.ID); b != nil && !b.Allow() {
+				ch <- hr{idx: idx, conn: conn, err: fmt.Errorf("circuit breaker open for %s", conn.ID)}
+				return
+			}
 			if delay > 0 {
 				select {
 				case <-time.After(delay):
@@ -551,13 +697,21 @@ func (p *ProxyHandler) doHedgedUpstream(r *http.Request, candidates []*Connectio
 		if res.resp == nil {
 			continue
 		}
-		if res.resp.StatusCode == 429 || res.resp.StatusCode >= 500 {
+		// Read a bounded prefix before deciding: a stop-class 4xx body ("insufficient
+		// credits") means this candidate is unusable for THIS request, even though a
+		// bare 4xx used to count as a winner. Non-2xx bodies are small error payloads.
+		peek, _ := io.ReadAll(io.LimitReader(res.resp.Body, 64<<10))
+		res.resp.Body.Close()
+		if reason := hedgeIsReject(res.resp.StatusCode, peek); reason != "" {
+			// This candidate lost the race for a reason that outlives the request:
+			// record it so the account is cooled down instead of being picked again.
+			p.recordHedgeRejection(res.conn, res.resp.StatusCode, peek)
 			if firstErr == "" {
-				firstErr = fmt.Sprintf("status %d", res.resp.StatusCode)
+				firstErr = fmt.Sprintf("status %d (%s)", res.resp.StatusCode, reason)
 			}
-			res.resp.Body.Close()
 			continue
 		}
+		res.resp.Body = io.NopCloser(bytes.NewReader(peek))
 		// Cancel only the losing candidate immediately; drain its response body
 		// asynchronously if it still finishes so no socket leaks.
 		loser := 1 - res.idx
