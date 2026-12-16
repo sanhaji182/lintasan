@@ -577,8 +577,15 @@ func (p *ProxyHandler) recordHedgeRejection(conn *Connection, status int, body [
 		return
 	}
 	// A stop-class refusal is deterministic: open the breaker now instead of
-	// burning two more requests to prove it.
-	p.getBreaker(conn.ID).Trip()
+	// burning two more requests to prove it. An ACCOUNT stop (spent credits)
+	// additionally parks the account, because a 30s breaker let the next
+	// request rediscover the same dead account.
+	cls := lb.ClassifyUpstreamError("", status, string(body), 0)
+	if cls.AccountStop {
+		p.getBreaker(conn.ID).Park(p.accountParkDuration())
+	} else {
+		p.getBreaker(conn.ID).Trip()
+	}
 	p.recordUpstreamStopProvenance(conn.ID, status, body)
 }
 

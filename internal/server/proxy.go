@@ -1197,6 +1197,18 @@ retryPass:
 
 			// Circuit breaker check
 			breaker := p.getBreaker(conn.ID)
+			// A PARKED breaker is an account-level stop (spent credits, expired
+			// allowance) that we already paid an upstream call to learn. Skip it
+			// SILENTLY: no attempt, no log row, no breaker-failure noise. Logging
+			// one 503 per parked account per request is what turned 4 spent
+			// accounts into a steady flood of 503 rows (measured 2026-12-15:
+			// 133 rows per account per 30 minutes) and it told the operator
+			// nothing the park had not already established.
+			if breaker.Parked() {
+				lastErr = fmt.Sprintf("all accounts for %s are out of credits (parked)", attemptModel)
+				lastStatusCode = http.StatusServiceUnavailable
+				continue
+			}
 			if !breaker.Allow() {
 				lastErr = fmt.Sprintf("circuit breaker open for %s", conn.ID)
 				lastStatusCode = 503
@@ -1383,7 +1395,17 @@ retryPass:
 				lastErr = string(b)
 				cls := lb.ClassifyUpstreamError(conn.Format, resp.StatusCode, lastErr, 0)
 				if i < len(candidates)-1 || cls.ShouldFallback {
-					if cls.ShouldFallback && !cls.Backoff {
+					if cls.ShouldFallback && cls.AccountStop {
+						// A deterministic ACCOUNT stop (spent credits, expired
+						// allowance) does not heal in 30s. The exponential
+						// backoff alone capped out at 5 minutes, so the same
+						// dead account came back on every few requests: the
+						// 400/503 churn measured on production 2026-12-15.
+						// Park it for the long window instead, and record the
+						// provenance once so the dashboard can show it.
+						breaker.Park(p.accountStopPark(lastErr))
+						p.recordUpstreamStopProvenance(conn.ID, resp.StatusCode, b)
+					} else if cls.ShouldFallback && !cls.Backoff {
 						breaker.Failure()
 					} else if cls.ShouldFallback {
 						// Deterministic stop-class (spent account, plan gate): the
@@ -1403,6 +1425,15 @@ retryPass:
 						p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
 					}
 					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					if cls.AccountStop {
+						// The upstream body is a fact about OUR account, not
+						// about the caller's request: "You have insufficient
+						// credits" tells a client nothing it can act on and
+						// leaks our billing state. Surface a proxy-level 503
+						// that names the condition instead.
+						lastErr = fmt.Sprintf("all accounts for %s are out of credits", candidateModel)
+						lastStatusCode = http.StatusServiceUnavailable
+					}
 					if p.fb != nil {
 						if should, reason := fallback.ShouldTriggerFallback(resp.StatusCode, false, false); should {
 							p.fb.RecordEvent(candidateModel, "", reason, resp.StatusCode)
@@ -1445,6 +1476,25 @@ retryPass:
 				}
 				if hint, queued := qoder.BackoffHintFromBody(b); queued && hint > maxRetryAfter {
 					maxRetryAfter = hint
+				}
+				// An allowance refusal that states its own reset time is an
+				// ACCOUNT stop with a KNOWN expiry, not a transient rate limit:
+				// "You've reached your weekly usage limit for your plan. Your
+				// limit resets at 2026-12-18T05:42:03.288Z." (CommandCode,
+				// measured 2026-12-15). Backing off 30s and re-picking it made
+				// this the largest churn source in production: a breaker that
+				// opened and closed every few requests, one 429 + one 503 per
+				// cycle, for days. Park until the provider says it can serve
+				// again instead, and record the provenance once.
+				if reset := planResetAt(lastErr); !reset.IsZero() {
+					breaker.Park(p.accountStopPark(lastErr))
+					p.recordUpstreamStopProvenance(conn.ID, resp.StatusCode, b)
+					p.recordMultiAccountResultClassified(conn.PoolID, poolAccountID, false, true, lastErr)
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					if p.fb != nil {
+						p.fb.RecordEvent(candidateModel, "", fallback.Reason429, resp.StatusCode)
+					}
+					continue
 				}
 				breaker.Failure()
 				// B1 classified: the 429 body may say something the classifier

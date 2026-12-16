@@ -52,6 +52,11 @@ type ErrorRule struct {
 	Status   int    // HTTP status match (fallback when text rules miss)
 	Cooldown time.Duration
 	Backoff  bool // expiry uses exponential backoff, not a fixed cooldown
+	// AccountStop marks a refusal that is a property of the ACCOUNT, not of the
+	// request: it will answer identically until a human tops the account up or
+	// the billing period resets. Callers should park the account for a long
+	// window instead of re-probing it on a short backoff.
+	AccountStop bool
 }
 
 // TextRules and StatusRules are separate so the hot path scans text first
@@ -74,10 +79,10 @@ var textRules = []ErrorRule{
 	// account's error straight through instead of trying the next account.
 	// Measured 2026-12-15: two of five CommandCode accounts were spent and every
 	// request died on the highest-priority one.
-	{Text: "insufficient credits", Backoff: true},
-	{Text: "insufficient credit", Backoff: true},
-	{Text: "no credit", Backoff: true},
-	{Text: "credits exhausted", Backoff: true},
+	{Text: "insufficient credits", Backoff: true, AccountStop: true},
+	{Text: "insufficient credit", Backoff: true, AccountStop: true},
+	{Text: "no credit", Backoff: true, AccountStop: true},
+	{Text: "credits exhausted", Backoff: true, AccountStop: true},
 	{Text: "capacity", Backoff: true},
 	{Text: "overloaded", Backoff: true},
 	{Text: "resource_exhausted", Backoff: true},
@@ -107,6 +112,10 @@ type Classification struct {
 	Cooldown        time.Duration
 	Backoff         bool
 	NewBackoffLevel int
+	// AccountStop is true when the refusal belongs to the account (spent
+	// credits, expired allowance) and will not clear by retrying. Callers use
+	// it to PARK the account rather than merely back off a few seconds.
+	AccountStop bool
 }
 
 // BackoffCooldown computes the exponential cooldown for a backoff level
@@ -149,9 +158,10 @@ func ClassifyUpstreamError(provider string, status int, errText string, backoffL
 				Backoff:         true,
 				Cooldown:        BackoffCooldown(newLevel),
 				NewBackoffLevel: newLevel,
+				AccountStop:     r.AccountStop,
 			}
 		}
-		return Classification{ShouldFallback: true, Cooldown: r.Cooldown}
+		return Classification{ShouldFallback: true, Cooldown: r.Cooldown, AccountStop: r.AccountStop}
 	}
 	return Classification{ShouldFallback: false}
 }

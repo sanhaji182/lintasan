@@ -53,6 +53,14 @@ type Breaker struct {
 	cooldown      time.Duration // time before transitioning to half-open (default 30s)
 	halfOpenMax   int           // max test requests allowed in half-open (default 2)
 	halfOpenCount int           // number of test requests sent in current half-open window
+
+	// parkUntil extends this breaker's Open window past its transient cooldown.
+	// A DETERMINISTIC refusal (spent account, revoked key) is not a blip: it
+	// answers identically for hours. Without a park the 30s cooldown handed the
+	// same dead account the next request every few minutes, which is what wrote
+	// a steady stream of 400 + "circuit breaker open" 503 rows to production on
+	// 2026-12-15 while healthy accounts served the same model.
+	parkUntil time.Time
 }
 
 // New creates a new Breaker with the given failure threshold and cooldown duration.
@@ -88,6 +96,19 @@ func (b *Breaker) Allow() bool {
 		return true
 
 	case StateOpen:
+		if !b.parkUntil.IsZero() && !time.Now().Before(b.parkUntil) {
+			// The park has run its course. Count the transient cooldown as
+			// satisfied too: the account already sat out a window far longer
+			// than the cooldown, and requiring another 30s would only delay the
+			// recovery probe.
+			b.parkUntil = time.Time{}
+			b.lastFailure = time.Now().Add(-b.cooldown)
+		}
+		// A park outlives the transient cooldown: while it is in force the
+		// breaker stays Open regardless of how long ago the failure was.
+		if !b.parkUntil.IsZero() {
+			return false
+		}
 		if time.Since(b.lastFailure) >= b.cooldown {
 			b.state = StateHalfOpen
 			b.halfOpenCount = 1
@@ -121,6 +142,7 @@ func (b *Breaker) Success() {
 		b.failures = 0
 		b.halfOpenCount = 0
 		b.state = StateClosed
+		b.parkUntil = time.Time{}
 
 	case StateClosed:
 		b.failures = 0
@@ -200,6 +222,33 @@ func (b *Breaker) Trip() {
 	b.lastFailure = time.Now()
 }
 
+// Park opens the breaker for d, ignoring the transient cooldown.
+//
+// Use for DETERMINISTIC account refusals: a spent account, an expired
+// subscription, a revoked key. Those do not heal in 30 seconds and re-probing
+// them costs a real upstream call plus a log row every time. The breaker
+// half-opens normally once the park expires, so a topped-up account returns
+// without a restart.
+func (b *Breaker) Park(d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.state = StateOpen
+	b.failures = b.threshold
+	b.halfOpenCount = 0
+	b.lastFailure = time.Now()
+	b.parkUntil = b.lastFailure.Add(d)
+}
+
+// Parked reports whether a park window is currently in force.
+func (b *Breaker) Parked() bool {
+	b.mu.RLock()
+	defer b.mu.RUnlock()
+	return !b.parkUntil.IsZero() && time.Now().Before(b.parkUntil)
+}
+
 // Reset returns the breaker to its initial Closed state, clearing all counters.
 func (b *Breaker) Reset() {
 	b.mu.Lock()
@@ -207,6 +256,7 @@ func (b *Breaker) Reset() {
 	b.state = StateClosed
 	b.failures = 0
 	b.halfOpenCount = 0
+	b.parkUntil = time.Time{}
 }
 
 // HalfOpenMax returns the max number of test requests allowed in half-open state.
