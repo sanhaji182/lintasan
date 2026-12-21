@@ -3213,11 +3213,28 @@ func (p *ProxyHandler) resolveCombo(name string) ([]*Connection, string, bool) {
 		return nil, name, false
 	}
 
-	// Determine the resolved model from the first entry
-	resolvedModel := resolved[0].Model
+	// determined below: the first concrete model in candidate order
 
 	var out []*Connection
+	resolvedModel := ""
 	for _, entry := range resolved {
+		// Pool entry: "*" expands to every model this upstream currently
+		// serves that the operator selected, ranked best-first. Lets a combo
+		// survive upstream model renames without editing the routing.
+		if entry.Model == "*" {
+			for _, ac := range p.expandPoolEntry(entry.ConnectionID, entry.ProviderID, nil) {
+				if resolvedModel == "" {
+					resolvedModel = ac.model
+				}
+				cCopy := *ac.conn
+				cCopy.TargetModel = ac.model
+				if entry.APIKey != "" {
+					cCopy.APIKey = entry.APIKey
+				}
+				out = append(out, &cCopy)
+			}
+			continue
+		}
 		var conns []*Connection
 		if entry.ProviderID != "" {
 			conns = p.connectionsForModelAndProvider(entry.Model, entry.ProviderID)
@@ -3225,6 +3242,9 @@ func (p *ProxyHandler) resolveCombo(name string) ([]*Connection, string, bool) {
 			conns = p.connectionsForModelAndIDs(entry.Model, []string{entry.ConnectionID})
 		} else {
 			conns = p.connectionsForModelAndIDs(entry.Model, nil)
+		}
+		if resolvedModel == "" && len(conns) > 0 {
+			resolvedModel = entry.Model
 		}
 		for _, c := range conns {
 			cCopy := *c
@@ -3238,6 +3258,9 @@ func (p *ProxyHandler) resolveCombo(name string) ([]*Connection, string, bool) {
 	}
 	if len(out) == 0 {
 		return nil, name, false
+	}
+	if resolvedModel == "" {
+		resolvedModel = resolved[0].Model
 	}
 	return out, resolvedModel, true
 }
