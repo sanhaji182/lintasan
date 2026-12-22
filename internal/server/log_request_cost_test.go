@@ -137,14 +137,17 @@ func TestLogRequestPersistsOAuthSessionID(t *testing.T) {
 
 func TestOAuthSessionUsageAggregatesLast30Days(t *testing.T) {
 	h := newTestProxyHandler(t)
+	// created_at is UTC by contract (see proxy.go's writer). Seeding 'localtime'
+	// here would push these rows 7h into the future on a WIB host; the 30-day
+	// cutoff in oauthSessionUsage is computed in UTC, so the fixture must match.
 	if _, err := h.db.Conn().Exec(`
 		INSERT INTO request_logs (id, connection_id, provider, oauth_session_id, model, status, input_tokens, output_tokens, created_at)
 		VALUES
-		 ('r1','c1','prov','s1','m',200,10,5,datetime('now','localtime')),
-		 ('r2','c1','prov','s1','m',429,0,0,datetime('now','localtime')),
-		 ('r3','c1','prov','s2','m',200,7,3,datetime('now','localtime')),
+		 ('r1','c1','prov','s1','m',200,10,5,datetime('now')),
+		 ('r2','c1','prov','s1','m',429,0,0,datetime('now')),
+		 ('r3','c1','prov','s2','m',200,7,3,datetime('now')),
 		 ('old','c1','prov','s1','m',200,99,99,'2020-01-01 00:00:00'),
-		 ('none','c1','prov','','m',200,99,99,datetime('now','localtime'))`); err != nil {
+		 ('none','c1','prov','','m',200,99,99,datetime('now'))`); err != nil {
 		t.Fatalf("seed logs: %v", err)
 	}
 
