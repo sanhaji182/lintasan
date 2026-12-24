@@ -1057,6 +1057,20 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		filterArgs = append(filterArgs, "%"+providerStr+"%")
 	}
 
+	// key_id filters by the dashboard API key that carried the request. "none"
+	// selects the rows that arrived on the master key or a dashboard JWT (key_id
+	// is ''), which is a real bucket an operator needs to isolate — those rows are
+	// not unattributed traffic, they are traffic that never used a dashboard key.
+	keyStr := r.URL.Query().Get("key")
+	if keyStr != "" {
+		if keyStr == "none" {
+			whereClauses = append(whereClauses, "COALESCE(key_id,'') = ''")
+		} else {
+			whereClauses = append(whereClauses, "key_id = ?")
+			filterArgs = append(filterArgs, keyStr)
+		}
+	}
+
 	var whereSQL string
 	if len(whereClauses) > 0 {
 		whereSQL = "WHERE " + strings.Join(whereClauses, " AND ")
@@ -1064,7 +1078,7 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	queryArgs := append(filterArgs, limit, offset)
 
 	rows, err := s.db.Conn().Query(`
-		SELECT id, COALESCE(connection_id,''), COALESCE(provider,''), COALESCE(model,''), COALESCE(status,0), COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(latency_ms,0), COALESCE(cached,0), error, COALESCE(created_at,'')
+		SELECT id, COALESCE(connection_id,''), COALESCE(provider,''), COALESCE(model,''), COALESCE(status,0), COALESCE(input_tokens,0), COALESCE(output_tokens,0), COALESCE(latency_ms,0), COALESCE(cached,0), error, COALESCE(created_at,''), COALESCE(key_id,'')
 		FROM request_logs
 		`+whereSQL+`
 		ORDER BY created_at DESC
@@ -1088,13 +1102,18 @@ func (s *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 		Cached       int    `json:"cached"`
 		Error        string `json:"error"`
 		CreatedAt    string `json:"created_at"`
+		// KeyID is the dashboard API key that carried the request; "" means the
+		// turn arrived on the master key or a dashboard JWT instead. Historical
+		// rows written before the column existed are also "" — absence of a key,
+		// not of attribution.
+		KeyID string `json:"key_id"`
 	}
 
 	var logs []LogEntry
 	for rows.Next() {
 		var l LogEntry
 		var errStr sql.NullString
-		if err := rows.Scan(&l.ID, &l.ConnectionID, &l.Provider, &l.Model, &l.Status, &l.InputTokens, &l.OutputTokens, &l.LatencyMs, &l.Cached, &errStr, &l.CreatedAt); err != nil {
+		if err := rows.Scan(&l.ID, &l.ConnectionID, &l.Provider, &l.Model, &l.Status, &l.InputTokens, &l.OutputTokens, &l.LatencyMs, &l.Cached, &errStr, &l.CreatedAt, &l.KeyID); err != nil {
 			continue
 		}
 		if errStr.Valid {

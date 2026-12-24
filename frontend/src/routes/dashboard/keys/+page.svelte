@@ -7,6 +7,7 @@
   import EmptyState from '$lib/components/EmptyState.svelte';
   import { showToast } from '$lib/toast';
   import { Key, Plus, Copy, Trash2, X, Check, AlertCircle, ShieldAlert, LockKeyhole, SlidersHorizontal } from 'lucide-svelte/icons';
+  import { formatJakartaTimestamp } from '$lib/time';
   import ModelAccessPicker, { type PickerModel } from '$lib/components/ModelAccessPicker.svelte';
 
   let keys = $state<any[]>([]);
@@ -108,8 +109,24 @@
 
   const summary = $derived({
     total: keys.length,
-    active: keys.filter(k => k.is_active !== false).length
+    active: keys.filter(k => k.is_active !== false).length,
+    // Log rows attributed to issued keys. These are upstream ATTEMPTS, not client
+    // requests: one turn that fails over across three connections writes three
+    // rows. Labelled "attempts" everywhere so a key serving one flaky turn does
+    // not read as three times the traffic. Rows written before key attribution
+    // existed are unattributable and deliberately excluded — counting them would
+    // inflate every key's share.
+    attempts: keys.reduce((n, k) => n + (k.usage?.requests || 0), 0),
+    silent: keys.filter(k => (k.usage?.requests || 0) === 0).length
   });
+
+  // lastUsedLabel renders a key's most recent attributed request. "Never" is a
+  // real answer (an issued key that has not been used) and must not be blanked,
+  // because a blank cell reads as "not loaded".
+  function lastUsedLabel(usage: any): string {
+    if (!usage?.last_used) return 'Never';
+    return formatJakartaTimestamp(usage.last_used);
+  }
 
   async function loadKeys() {
     const res = await api.get<any>('/api/keys');
@@ -211,7 +228,8 @@
   <div class="summary-grid">
     <div class="summary-card"><span>Total keys</span><strong>{summary.total}</strong></div>
     <div class="summary-card active"><span>Active</span><strong>{summary.active}</strong></div>
-    <div class="summary-card security"><span>Stored display</span><strong>Masked</strong></div>
+    <div class="summary-card"><span>Attributed attempts</span><strong>{summary.attempts.toLocaleString()}</strong></div>
+    <div class="summary-card security"><span>Never used</span><strong>{summary.silent}</strong></div>
   </div>
 
   {#if showForm}
@@ -247,12 +265,12 @@
   {:else}
     <section class="keys-card">
       <div class="table-heading">
-        <div><strong>Issued keys</strong><span>Saved secrets are masked and cannot be copied as credentials.</span></div>
+        <div><strong>Issued keys</strong><span>Saved secrets are masked and cannot be copied as credentials. Attempts count upstream rows, so a turn that failed over across connections counts once per connection.</span></div>
         <div class="masked-badge"><LockKeyhole size={13} /> Masked list</div>
       </div>
       <div class="table-scroll">
         <table>
-          <thead><tr><th>Name</th><th>Key fingerprint</th><th>Model access</th><th>Created</th><th><span class="sr-only">Actions</span></th></tr></thead>
+          <thead><tr><th>Name</th><th>Key fingerprint</th><th>Model access</th><th>Attempts</th><th>Last used</th><th>Created</th><th><span class="sr-only">Actions</span></th></tr></thead>
           <tbody>
             {#each keys as k}
               <tr>
@@ -275,6 +293,17 @@
                     <span class="all-models">All models</span>
                   {/if}
                 </td>
+                <td class="traffic">
+                  {#if (k.usage?.requests || 0) > 0}
+                    <strong>{(k.usage.requests).toLocaleString()}</strong>
+                    <span class="traffic-detail">
+                      {((k.usage.input_tokens || 0) + (k.usage.output_tokens || 0)).toLocaleString()} tokens{#if k.usage.errors} · {k.usage.errors} error{/if}
+                    </span>
+                  {:else}
+                    <span class="traffic-idle">no traffic yet</span>
+                  {/if}
+                </td>
+                <td class="created-date">{lastUsedLabel(k.usage)}</td>
                 <td class="created-date">{k.created_at ? new Date(k.created_at).toLocaleDateString() : '-'}</td>
                 <td class="actions">
                   <button class="edit-button" onclick={() => openPolicy(k)} title="Edit model access" aria-label={`Edit model access for ${k.name || 'unnamed'} key`}><SlidersHorizontal size={15} /></button>
@@ -352,7 +381,7 @@
   h2 { margin: 5px 0 7px; font-size: 23px; }
   .hero-card p, .secret-dialog p { margin: 0; color: var(--color-fg-2); font-size: 13px; }
   .create-button { margin-left: auto; flex: none; display: inline-flex; align-items: center; gap: 7px; }
-  .summary-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 16px; }
+  .summary-grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 16px; }
   .summary-card { padding: 14px 16px; border-radius: 12px; border: 1px solid var(--color-border); background: var(--color-bg-card); }
   .summary-card span { display: block; color: var(--color-fg-3); font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em; }
   .summary-card strong { display: block; margin-top: 4px; color: var(--color-fg-0); font: 700 20px var(--font-mono); }
@@ -399,6 +428,12 @@
   .masked-key { display: inline-block; padding: 4px 8px; border-radius: 6px; background: var(--color-bg-body); color: var(--color-fg-2); font-size: 11px; }
   .masked-note { display: block; margin-top: 4px; color: var(--color-fg-3); font-size: 10px; }
   .created-date { color: var(--color-fg-3); font-size: 12px; }
+  /* Traffic cell: the request count is the headline, tokens/errors are context.
+     An idle key says "no traffic" explicitly — an empty cell would read as a
+     failed lookup rather than a key nobody has used. */
+  .traffic strong { display: block; font: 600 13px var(--font-mono); color: var(--color-fg-0); }
+  .traffic .traffic-detail { display: block; font-size: 11px; color: var(--color-fg-3); }
+  .traffic .traffic-idle { font-size: 12px; color: var(--color-fg-3); font-style: italic; }
   .actions { text-align: right; }
   .delete-button { display: inline-grid; place-items: center; padding: 7px; border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-bg-card); color: var(--color-error); cursor: pointer; }
   .delete-button:hover { background: var(--color-error-light); }

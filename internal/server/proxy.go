@@ -504,6 +504,12 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		}
 	}()
 	start := time.Now()
+	// keyID is the dashboard API key that carried this request ("" for master
+	// key / dashboard JWT traffic). Captured once here so every log row written
+	// across the retry, hedge, and fallback paths attributes the turn to the same
+	// key — the request cannot change key mid-flight, and re-reading the context
+	// at each call site would invite one path silently forgetting it.
+	keyID := apiKeyIDFromContext(r)
 
 	const maxProxyRequestBytes = 32 << 20 // 32 MiB request body cap
 	r.Body = http.MaxBytesReader(w, r.Body, maxProxyRequestBytes)
@@ -735,7 +741,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 					})
 				}
 			}
-			p.logRequest(model, "exact-cache", "cache", "", 200, time.Since(start).Milliseconds(), inTok, outTok, true, "", taskClass, modeLabel)
+			p.logRequest(model, "exact-cache", "cache", "", 200, time.Since(start).Milliseconds(), inTok, outTok, true, "", taskClass, modeLabel, keyID)
 			w.Header().Set("Content-Type", "application/json")
 			w.Header().Set("X-Cache", "HIT")
 			w.Header().Set("X-Lintasan-Cache", "EXACT-HIT")
@@ -765,7 +771,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 					})
 				}
 			}
-			p.logRequest(model, "stream-cache", "cache", "", 200, time.Since(start).Milliseconds(), 0, totalTokens, true, "", taskClass, modeLabel)
+			p.logRequest(model, "stream-cache", "cache", "", 200, time.Since(start).Milliseconds(), 0, totalTokens, true, "", taskClass, modeLabel, keyID)
 			w.Header().Set("X-Cache", "HIT")
 			w.Header().Set("X-Lintasan-Cache", "STREAM-HIT")
 			cache.ReplayStream(w, chunks)
@@ -802,7 +808,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 					})
 				}
 			}
-			p.logRequest(model, "semantic-cache", "cache", "", 200, time.Since(start).Milliseconds(), inTok, outTok, true, fmt.Sprintf("score=%.3f", score), taskClass, modeLabel)
+			p.logRequest(model, "semantic-cache", "cache", "", 200, time.Since(start).Milliseconds(), inTok, outTok, true, fmt.Sprintf("score=%.3f", score), taskClass, modeLabel, keyID)
 
 			if stream {
 				w.Header().Set("Content-Type", "text/event-stream")
@@ -1032,7 +1038,7 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 			}
 			w.WriteHeader(hedgeResp.StatusCode)
 			w.Write(b)
-			p.logRequest(resolvedModel, hedgeConn.ID, hedgeConn.Name, hedgeConn.oauthSessionID, hedgeResp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel)
+			p.logRequest(resolvedModel, hedgeConn.ID, hedgeConn.Name, hedgeConn.oauthSessionID, hedgeResp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, keyID)
 			p.emitGenAISpan(r, start, hedgeConn.Name, model, resolvedModel, hedgeResp.StatusCode, tokensIn, tokensOut, 0, 0, false, false, "")
 			if exactCacheEnabled && !stream && hedgeResp.StatusCode == 200 {
 				params := cacheParamsFromRequest(req)
@@ -1212,7 +1218,7 @@ retryPass:
 			if !breaker.Allow() {
 				lastErr = fmt.Sprintf("circuit breaker open for %s", conn.ID)
 				lastStatusCode = 503
-				p.logRequest(attemptModel, conn.ID, conn.Name, conn.oauthSessionID, 503, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+				p.logRequest(attemptModel, conn.ID, conn.Name, conn.oauthSessionID, 503, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 				if p.fb != nil {
 					p.fb.RecordEvent(attemptModel, "", fallback.ReasonCircuit, 503)
 				}
@@ -1246,7 +1252,7 @@ retryPass:
 			if p.quota != nil && !p.quota.Allow(conn.ID, estTokens) {
 				lastErr = fmt.Sprintf("quota exhausted for %s", conn.ID)
 				lastStatusCode = 429
-				p.logRequest(attemptModel, conn.ID, conn.Name, conn.oauthSessionID, 429, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+				p.logRequest(attemptModel, conn.ID, conn.Name, conn.oauthSessionID, 429, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 				if p.fb != nil {
 					p.fb.RecordEvent(attemptModel, "", fallback.Reason429, 429)
 				}
@@ -1337,7 +1343,7 @@ retryPass:
 				if isAntigravityReauth(retryErr) {
 					lastStatusCode = http.StatusUnauthorized
 					p.flagConnectionReauth(conn.ID, candidateModel, lastErr)
-					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, http.StatusUnauthorized, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, http.StatusUnauthorized, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 					// A dead session is an ACCOUNT problem, not a model problem:
 					// other providers may serve this very model with a live key.
 					// Without this widening the loop simply ends and the caller
@@ -1359,7 +1365,7 @@ retryPass:
 				}
 				failureUnlessClientGone(breaker, r.Context())
 				p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
-				p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+				p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 				if p.fb != nil {
 					if should, reason := fallback.ShouldTriggerFallback(502, false, false); should {
 						p.fb.RecordEvent(candidateModel, "", reason, 502)
@@ -1424,7 +1430,7 @@ retryPass:
 					} else {
 						p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
 					}
-					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 					if cls.AccountStop {
 						// The upstream body is a fact about OUR account, not
 						// about the caller's request: "You have insufficient
@@ -1490,7 +1496,7 @@ retryPass:
 					breaker.Park(p.accountStopPark(lastErr))
 					p.recordUpstreamStopProvenance(conn.ID, resp.StatusCode, b)
 					p.recordMultiAccountResultClassified(conn.PoolID, poolAccountID, false, true, lastErr)
-					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 					if p.fb != nil {
 						p.fb.RecordEvent(candidateModel, "", fallback.Reason429, resp.StatusCode)
 					}
@@ -1502,7 +1508,7 @@ retryPass:
 				// body keeps the pool's default 60s cooldown. lastErr carries the
 				// upstream response body here.
 				p.recordMultiAccountResultClassified(conn.PoolID, poolAccountID, false, true, lastErr)
-				p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+				p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 				if p.fb != nil {
 					p.fb.RecordEvent(candidateModel, "", fallback.Reason429, resp.StatusCode)
 				}
@@ -1561,7 +1567,7 @@ retryPass:
 					} else {
 						p.markPoolAccountAuthFailed(conn.PoolID, poolAccountID)
 					}
-					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 
 					if poolResp, poolAcct := p.retryPoolAccounts(r, conn, candidateBody, candidateModel, start, taskClass, modeLabel, &lastErr, &lastStatusCode); poolResp != nil {
 						if poolResp.StatusCode < 400 {
@@ -1583,7 +1589,7 @@ retryPass:
 					}
 				} else {
 					p.recordMultiAccountResult(conn.PoolID, poolAccountID, false, false)
-					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 				}
 
 				if !recovered {
@@ -1805,7 +1811,7 @@ retryPass:
 					lastStatusCode = http.StatusBadGateway
 					qCostStream = costSample{}
 
-					p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, qCostStream)
+					p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, qCostStream, keyID)
 
 					// A plain model route yields exactly ONE candidate, so without this
 					// the `continue` above would simply exit the loop and the client would
@@ -1880,7 +1886,7 @@ retryPass:
 						}
 					}
 
-					p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostStream)
+					p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostStream, keyID)
 					if ttft := commit.TTFT(); ttft > 0 {
 						metrics.ObserveTTFT(ttft.Seconds())
 					}
@@ -1927,7 +1933,7 @@ retryPass:
 				lastErr = readErr.Error()
 				lastStatusCode = http.StatusGatewayTimeout
 				failureUnlessClientGone(breaker, r.Context())
-				p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, http.StatusGatewayTimeout, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, costSample{})
+				p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, http.StatusGatewayTimeout, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, costSample{}, keyID)
 				// Another candidate may still answer; the timeout is retryable in the same
 				// sense a refused credential is — the connection is unusable for THIS
 				// request, not permanently dead.
@@ -1958,7 +1964,7 @@ retryPass:
 					lastErr = qErr.Error()
 					lastStatusCode = http.StatusBadGateway
 					breaker.Failure()
-					p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, qCost)
+					p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, qCost, keyID)
 					continue
 				}
 				qCostNonStream = qCost
@@ -1973,7 +1979,7 @@ retryPass:
 					lastErr = agErr.Error()
 					lastStatusCode = http.StatusBadGateway
 					breaker.Failure()
-					p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, costSample{})
+					p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, costSample{}, keyID)
 					continue
 				}
 				b = assembled
@@ -2015,7 +2021,7 @@ retryPass:
 				lastErr = "upstream returned synthetic motivational text"
 				lastStatusCode = http.StatusBadGateway
 				breaker.Failure()
-				p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel)
+				p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, 502, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
 				continue
 			}
 
@@ -2046,7 +2052,7 @@ retryPass:
 
 			w.WriteHeader(resp.StatusCode)
 			w.Write(b)
-			p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostNonStream)
+			p.logRequestCost(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), tokensIn, tokensOut, false, "", taskClass, modeLabel, qCostNonStream, keyID)
 			p.emitGenAISpan(r, start, conn.Name, model, candidateModel, resp.StatusCode, tokensIn, tokensOut, qCostNonStream.CachedTokens, 0, false, false, "")
 			if resp.StatusCode == 200 {
 				p.maybeMirrorShadow(req, candidateModel, time.Since(start).Milliseconds(), tokensIn, tokensOut)
@@ -3565,8 +3571,8 @@ func (p *ProxyHandler) getFirstConnection() (*Connection, error) {
 	return &conn, nil
 }
 
-func (p *ProxyHandler) logRequest(model, connID, provider, oauthSessionID string, status int, latencyMs int64, tokensIn, tokensOut int, cached bool, errMsg, taskClass, mode string) {
-	p.logRequestCost(model, connID, provider, oauthSessionID, status, latencyMs, tokensIn, tokensOut, cached, errMsg, taskClass, mode, costSample{})
+func (p *ProxyHandler) logRequest(model, connID, provider, oauthSessionID string, status int, latencyMs int64, tokensIn, tokensOut int, cached bool, errMsg, taskClass, mode, keyID string) {
+	p.logRequestCost(model, connID, provider, oauthSessionID, status, latencyMs, tokensIn, tokensOut, cached, errMsg, taskClass, mode, costSample{}, keyID)
 }
 
 // costSample carries an upstream-reported charge alongside a request log row.
@@ -3586,7 +3592,7 @@ type costSample struct {
 // provider leaves them NULL, and a stored 0 would read as "this request was free"
 // on the dashboard. Qoder is the provider that populates them, from its usage
 // frame's `credits` and `prompt_tokens_details.cached_tokens`.
-func (p *ProxyHandler) logRequestCost(model, connID, provider, oauthSessionID string, status int, latencyMs int64, tokensIn, tokensOut int, cached bool, errMsg, taskClass, mode string, cost costSample) {
+func (p *ProxyHandler) logRequestCost(model, connID, provider, oauthSessionID string, status int, latencyMs int64, tokensIn, tokensOut int, cached bool, errMsg, taskClass, mode string, cost costSample, keyID string) {
 	cachedInt := 0
 	if cached {
 		cachedInt = 1
@@ -3600,9 +3606,9 @@ func (p *ProxyHandler) logRequestCost(model, connID, provider, oauthSessionID st
 	}
 	id := uuid.New().String()
 	p.db.Conn().Exec(`
-		INSERT INTO request_logs (id, connection_id, provider, oauth_session_id, model, status, input_tokens, output_tokens, latency_ms, cached, error, created_at, credits, cached_tokens)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?)
-	`, id, connID, provider, oauthSessionID, model, status, tokensIn, tokensOut, latencyMs, cachedInt, errMsg, creditsVal, cachedTokVal)
+		INSERT INTO request_logs (id, connection_id, provider, oauth_session_id, model, status, input_tokens, output_tokens, latency_ms, cached, error, created_at, credits, cached_tokens, key_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), ?, ?, ?)
+	`, id, connID, provider, oauthSessionID, model, status, tokensIn, tokensOut, latencyMs, cachedInt, errMsg, creditsVal, cachedTokVal, keyID)
 	if p.telemetry != nil {
 		p.telemetry.Observe(provider, taskClass, mode, latencyMs, status, cached)
 	}

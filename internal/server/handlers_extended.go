@@ -6,6 +6,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/subtle"
+	"database/sql"
 	"encoding/csv"
 	"encoding/hex"
 	"encoding/json"
@@ -258,6 +259,36 @@ func (s *Server) handleFallbackDelete(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 	raw := s.getJSONSetting("api_keys", []any{})
 	items, _ := raw.([]any)
+	// Per-key traffic, keyed by key id. A key that never served a request has no
+	// row here and reports zero — that is a fact about the key, not a gap. Rows
+	// written before key_id existed carry '' and cannot be attributed back to a
+	// key, so they are excluded rather than spread across keys.
+	usage := map[string]map[string]any{}
+	if rows, err := s.db.Conn().Query(`
+		SELECT key_id, COUNT(*), COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
+		       MAX(created_at), COALESCE(SUM(CASE WHEN status >= 400 THEN 1 ELSE 0 END),0)
+		FROM request_logs
+		WHERE COALESCE(key_id,'') <> ''
+		GROUP BY key_id
+	`); err == nil {
+		defer rows.Close()
+		for rows.Next() {
+			var kid string
+			var requests, tokIn, tokOut, errors int
+			var lastUsed sql.NullString
+			if err := rows.Scan(&kid, &requests, &tokIn, &tokOut, &lastUsed, &errors); err != nil {
+				continue
+			}
+			usage[kid] = map[string]any{
+				"requests":      requests,
+				"input_tokens":  tokIn,
+				"output_tokens": tokOut,
+				"errors":        errors,
+				"last_used":     lastUsed.String,
+			}
+		}
+		rows.Err() // discard iteration errors: an unreadable counter must not fail the key list
+	}
 	masked := make([]any, 0, len(items))
 	for _, item := range items {
 		key, ok := item.(map[string]any)
@@ -275,6 +306,17 @@ func (s *Server) handleKeys(w http.ResponseWriter, r *http.Request) {
 				copy["prefix"] = secret[:4] + "…" + secret[len(secret)-4:]
 			} else {
 				copy["prefix"] = "Configured"
+			}
+		}
+		// Always present, even at zero, so the UI never has to guess whether a
+		// missing counter means "no traffic" or "not loaded".
+		if id, _ := key["id"].(string); id != "" {
+			if u, ok := usage[id]; ok {
+				copy["usage"] = u
+			} else {
+				copy["usage"] = map[string]any{
+					"requests": 0, "input_tokens": 0, "output_tokens": 0, "errors": 0, "last_used": "",
+				}
 			}
 		}
 		masked = append(masked, copy)

@@ -308,7 +308,7 @@ func (p *ProxyHandler) retryPoolAccounts(
 			*lastErr = string(b)
 			*lastStatus = resp.StatusCode
 			p.markPoolAccountAuthFailed(conn.PoolID, acctID)
-			p.logRequest(resolvedModel, cpy.ID, cpy.Name, cpy.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, *lastErr, taskClass, modeLabel)
+			p.logRequest(resolvedModel, cpy.ID, cpy.Name, cpy.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, *lastErr, taskClass, modeLabel, apiKeyIDFromContext(r))
 			continue
 		}
 		// Anything else (2xx, or even 429/5xx) is handed back to the main loop,

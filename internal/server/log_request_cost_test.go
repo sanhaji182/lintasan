@@ -50,7 +50,7 @@ func TestLogRequestCostPersistsStatusVerbatim(t *testing.T) {
 	h := newTestProxyHandler(t)
 
 	h.logRequestCost("qfmodel", "c-log", "Qoder probe", "", 502, 373, 0, 0, false,
-		"upstream refused this credential for this attempt (code 105)", "model-test", "probe", costSample{})
+		"upstream refused this credential for this attempt (code 105)", "model-test", "probe", costSample{}, "")
 
 	r := lastLogFor(t, h, "c-log")
 	if r.status != 502 {
@@ -71,7 +71,7 @@ func TestLogRequestCostPersistsReportedCharge(t *testing.T) {
 
 	h.logRequestCost("qmodel_38max", "c-cost", "Qoder", "", 200, 1924, 27, 109, false,
 		"", "model-test", "probe",
-		costSample{Credits: 0.409008, CachedTokens: 13188, Reported: true})
+		costSample{Credits: 0.409008, CachedTokens: 13188, Reported: true}, "")
 
 	r := lastLogFor(t, h, "c-cost")
 	if r.status != 200 {
@@ -90,7 +90,7 @@ func TestLogRequestCostPersistsReportedCharge(t *testing.T) {
 func TestLogRequestCostLeavesUnreportedFieldsNull(t *testing.T) {
 	h := newTestProxyHandler(t)
 
-	h.logRequestCost("m", "c-null", "prov", "", 200, 10, 0, 0, false, "", "", "", costSample{})
+	h.logRequestCost("m", "c-null", "prov", "", 200, 10, 0, 0, false, "", "", "", costSample{}, "")
 
 	r := lastLogFor(t, h, "c-null")
 	if r.credits != nil {
@@ -106,7 +106,7 @@ func TestLogRequestCostKeepsZeroChargeAsZero(t *testing.T) {
 	h := newTestProxyHandler(t)
 
 	h.logRequestCost("m", "c-zero", "prov", "", 200, 10, 5, 5, false, "", "", "",
-		costSample{Credits: 0, CachedTokens: 0, Reported: true})
+		costSample{Credits: 0, CachedTokens: 0, Reported: true}, "")
 
 	r := lastLogFor(t, h, "c-zero")
 	if r.credits == nil {
@@ -122,7 +122,7 @@ func TestLogRequestCostKeepsZeroChargeAsZero(t *testing.T) {
 func TestLogRequestPersistsOAuthSessionID(t *testing.T) {
 	h := newTestProxyHandler(t)
 
-	h.logRequest("m", "c-oauth", "prov", "session-abc", 200, 10, 5, 3, false, "", "chat", "normal")
+	h.logRequest("m", "c-oauth", "prov", "session-abc", 200, 10, 5, 3, false, "", "chat", "normal", "")
 
 	var got string
 	if err := h.db.Conn().QueryRow(
