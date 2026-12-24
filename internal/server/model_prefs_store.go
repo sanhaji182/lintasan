@@ -53,13 +53,23 @@ type ModelPref struct {
 // selectedModelsFor returns the models eligible for auto-routing on connID.
 //
 // Rule: discovered_models.is_active = 1 AND
-//       (the connection has NO preference rows at all OR prefs.enabled = 1).
+//
+//	(the connection has NO preference rows at all OR the model is selected).
+//
+// "Selected" means either an enabled pref row naming the model exactly, or an
+// enabled pref row whose model_id is a glob (`*`, `?`) matching it. Patterns let
+// an allowlist survive upstream renames — see model_prefs_pattern.go.
 //
 // The "no rows at all" branch is the safety valve: this feature is opt-in, and
 // a connection that has never been configured must keep its full discovered
 // set. Getting this wrong would silently empty a working provider — the request
 // loop would then have nothing to try and the operator would see a 502 with no
 // obvious cause.
+//
+// QUERY BUDGET: exactly one preference query plus one model query per call, no
+// matter how many patterns exist. The pattern set is small (an operator writes a
+// handful), and expanding it in Go avoids a self-join whose cost would grow with
+// the number of patterns on a MaxOpenConns(1) handle.
 func (p *ProxyHandler) selectedModelsFor(connID string) []SelectedModel {
 	if connID == "" {
 		return nil
@@ -68,21 +78,53 @@ func (p *ProxyHandler) selectedModelsFor(connID string) []SelectedModel {
 	// Take the branch decision first: this is a QueryRow (no open Rows), and it
 	// must not run while the list query's Rows are live.
 	hasPrefs := p.hasModelPrefs(connID)
-
-	q := `SELECT m.model_id, COALESCE(m.max_input_tokens,0), COALESCE(m.price_factor,0)
-	      FROM discovered_models m
-	      WHERE m.connection_id = ? AND m.is_active = 1
-	      ORDER BY m.model_id`
-	if hasPrefs {
-		q = `SELECT m.model_id, COALESCE(m.max_input_tokens,0), COALESCE(m.price_factor,0)
-		     FROM discovered_models m
-		     JOIN connection_model_prefs p
-		       ON p.connection_id = m.connection_id AND p.model_id = m.model_id
-		     WHERE m.connection_id = ? AND m.is_active = 1 AND p.enabled = 1
-		     ORDER BY m.model_id`
+	if !hasPrefs {
+		return p.activeModelsQuery(connID, false, nil, nil)
 	}
 
-	rows, err := p.db.Conn().Query(q, connID)
+	// Load every enabled preference once, split into literals and patterns, so
+	// the model selection below is pure in-memory filtering.
+	literals := map[string]bool{}
+	var patterns []string
+	prows, err := p.db.Conn().Query(
+		`SELECT model_id FROM connection_model_prefs
+		 WHERE connection_id = ? AND enabled = 1`, connID)
+	if err != nil {
+		// Fail SAFE, as before: an unreadable preference table must not take the
+		// provider out of rotation. Treat it as "no selection" (all active).
+		return p.activeModelsQuery(connID, false, nil, nil)
+	}
+	for prows.Next() {
+		var id string
+		if prows.Scan(&id) != nil {
+			continue
+		}
+		if isModelPattern(id) {
+			patterns = append(patterns, id)
+		} else {
+			literals[id] = true
+		}
+	}
+	prows.Close() // before the next query
+
+	// An enabled-but-unmatched selection yielding zero candidates is a real
+	// state the operator must be able to see (drift reports it), so this
+	// deliberately does NOT fall back to "everything".
+	return p.activeModelsQuery(connID, true, literals, patterns)
+}
+
+// activeModelsQuery loads the active models for connID and filters them by the
+// supplied selection. When filtered is false the selection arguments are ignored
+// and every active model is returned (the opt-in default).
+//
+// The model query itself always stays `is_active = 1`-only: preferences NARROW
+// the upstream's active set and never resurrect a model the upstream retired.
+func (p *ProxyHandler) activeModelsQuery(connID string, filtered bool, literals map[string]bool, patterns []string) []SelectedModel {
+	rows, err := p.db.Conn().Query(
+		`SELECT model_id, COALESCE(max_input_tokens,0), COALESCE(price_factor,0)
+		 FROM discovered_models
+		 WHERE connection_id = ? AND is_active = 1
+		 ORDER BY model_id`, connID)
 	if err != nil {
 		return nil
 	}
@@ -94,7 +136,10 @@ func (p *ProxyHandler) selectedModelsFor(connID string) []SelectedModel {
 		if rows.Scan(&m.ModelID, &m.ContextWindow, &m.PriceFactor) != nil {
 			continue
 		}
-		m.Explicit = hasPrefs
+		if filtered && !literals[m.ModelID] && !matchesAnyModelGlob(patterns, m.ModelID) {
+			continue
+		}
+		m.Explicit = filtered
 		out = append(out, m)
 	}
 	return out
@@ -289,6 +334,12 @@ type ModelPrefsDrift struct {
 }
 
 // ModelPrefsDriftFor computes the drift report for connID.
+//
+// Pattern prefs (`*`, `?`) are handled explicitly. A pattern is only "missing"
+// when it matches NOTHING the upstream currently advertises — not because no
+// discovered model is literally named `deepseek*-flash`. Without this, every
+// pattern would be reported as drift and the operator would learn to ignore the
+// panel.
 func (p *ProxyHandler) ModelPrefsDriftFor(connID string) ModelPrefsDrift {
 	var out ModelPrefsDrift
 	if connID == "" {
@@ -318,6 +369,22 @@ func (p *ProxyHandler) ModelPrefsDriftFor(connID string) ModelPrefsDrift {
 		for rows.Next() {
 			var id string
 			if rows.Scan(&id) != nil {
+				continue
+			}
+			if isModelPattern(id) {
+				// A pattern covers whatever it matches; those models are not
+				// "new" (the operator selected them) and the pattern is not
+				// "missing" while it matches at least one live id.
+				covered := false
+				for modelID := range active {
+					if matchModelGlob(id, modelID) {
+						covered = true
+						delete(active, modelID)
+					}
+				}
+				if !covered {
+					out.Missing = append(out.Missing, id)
+				}
 				continue
 			}
 			if !active[id] {
