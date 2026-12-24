@@ -210,10 +210,16 @@ func TestProxyNegativeStatusCode_Unix(t *testing.T) {
 func TestHandleStats_NoHardcodedStubs(t *testing.T) {
 	s := newRESTTestServer(t)
 
-	// Seed a recent request_log entry so the weekly query has data
+	// Seed a recent request_log entry so the weekly query has data.
+	// created_at must be UTC, matching the storage contract enforced by the
+	// production writer (proxy.go inserts datetime('now')). Seeding with
+	// 'localtime' shifts the row +7h on a WIB host, which pushes it into the
+	// next Jakarta day and makes the 7-day bucket query miss it entirely
+	// between 10:00-16:59 UTC (17:00-23:59 WIB) - a time-of-day dependent
+	// failure that has nothing to do with handleStats.
 	s.db.Conn().Exec(`
 		INSERT INTO request_logs(id, connection_id, provider, model, status, input_tokens, output_tokens, latency_ms, cached, created_at)
-		VALUES('test-1', 'conn-1', 'test', 'gpt-4o', 200, 100, 200, 25, 0, datetime('now', 'localtime'))
+		VALUES('test-1', 'conn-1', 'test', 'gpt-4o', 200, 100, 200, 25, 0, datetime('now'))
 	`)
 
 	rec := httptest.NewRecorder()

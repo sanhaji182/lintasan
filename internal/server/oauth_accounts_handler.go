@@ -257,7 +257,7 @@ func (s *Server) oauthSessionUsage() map[string]oauthAccountUsage {
 		       COALESCE(MAX(created_at), '')
 		FROM request_logs
 		WHERE oauth_session_id != ''
-		  AND datetime(created_at) >= datetime('now', 'localtime', '-30 days')
+		  AND datetime(created_at) >= datetime('now', '-30 days')
 		GROUP BY oauth_session_id`)
 	if err != nil {
 		return out
