@@ -343,9 +343,28 @@ func (s *Server) handlePutModelPrefs(w http.ResponseWriter, r *http.Request) {
 	for _, id := range requested {
 		if known[id] {
 			keep = append(keep, id)
-		} else {
-			unknown = append(unknown, id)
+			continue
 		}
+		// A glob is valid when it matches at least one discovered model on this
+		// connection. Requiring an exact hit would make patterns unsaveable,
+		// and accepting an unmatched pattern would store a selection that
+		// resolves to zero candidates — the exact bug the guardrail below
+		// exists to prevent. "Matches nothing today" is still rejected, but the
+		// error explains it is a pattern, not a typo.
+		if isModelPattern(id) {
+			matched := false
+			for modelID := range known {
+				if matchModelGlob(id, modelID) {
+					matched = true
+					break
+				}
+			}
+			if matched {
+				keep = append(keep, id)
+				continue
+			}
+		}
+		unknown = append(unknown, id)
 	}
 
 	// THE GUARDRAIL. A non-empty request that matches nothing would store a
