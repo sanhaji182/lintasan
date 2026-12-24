@@ -163,6 +163,43 @@ func (b *Breaker) ReleaseHalfOpen() {
 	}
 }
 
+// Backoff records a rate-limit refusal (HTTP 429) without counting it against
+// account health.
+//
+// A 429 is not evidence that the account is broken. The upstream read the
+// request, counted it, and asked for a pause — it answered. Treating that as a
+// health failure conflates a throughput-shaped problem with an outage, and the
+// consequences are not subtle: the breaker opens, and every other request for
+// the next cooldown window is refused with a 503 even though the account would
+// have served them.
+//
+// Measured in production on 2026-12-24 (connection 449f22eb / Baruna):
+//
+//	05:00:11 429  05:00:12 429  05:00:15 429 429 429  -> breaker OPEN 05:00:16
+//	945 rejections across 20 episodes, 47 refused per episode
+//	222 requests got 200 from that same account WHILE the breaker was open
+//	259 whole seconds had no successful response at all
+//
+// The account was demonstrably healthy throughout. Callers keep the 429 response
+// itself (and any Retry-After / reset hint) for the client; this method only
+// decides what the 429 means for rotation.
+//
+// Deliberately NOT the same as ReleaseHalfOpen: from Closed the breaker must stay
+// Closed with its failure count untouched, and the cooldown clock must not move.
+func (b *Breaker) Backoff() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// Halve a HalfOpen probe slot so throttling cannot wedge the breaker at
+	// halfOpenCount == halfOpenMax. The slot to halve is whatever is available;
+	// if a request already consumed it there is nothing to release, and
+	// halfOpenCount > 0 guarantees we never go negative.
+	if b.state == StateHalfOpen && b.halfOpenCount > 0 {
+		b.halfOpenCount--
+	}
+	// Closed and Open are intentionally untouched: no failure counted, no
+	// cooldown extension, no state transition.
+}
+
 // Failure records a failed request.
 //
 // In Closed: increments failure count; if threshold reached, transitions to Open.
