@@ -41,6 +41,16 @@ func virtualKeyPolicyFromContext(r *http.Request) *VirtualKeyPolicy {
 	return p
 }
 
+// apiKeyIDFromContext returns the id of the dashboard-issued API key that
+// authenticated r, or "" when the request arrived on the master key or a
+// dashboard JWT instead. It is the value persisted to request_logs.key_id.
+func apiKeyIDFromContext(r *http.Request) string {
+	if p := virtualKeyPolicyFromContext(r); p != nil {
+		return p.ID
+	}
+	return ""
+}
+
 // hashAPIKey returns the SHA-256 hex digest of an API key.
 func hashAPIKey(raw string) string {
 	sum := sha256.Sum256([]byte(raw))

@@ -296,6 +296,19 @@ func (d *DB) migrate() error {
 		`CREATE INDEX IF NOT EXISTS idx_request_logs_oauth_session ON request_logs(oauth_session_id, created_at)`,
 		// Cached portion of the prompt, the dominant cost variable for Qoder.
 		`ALTER TABLE request_logs ADD COLUMN cached_tokens INTEGER DEFAULT NULL`,
+		// Which dashboard-issued API key carried the request.
+		//
+		// Empty string, never guessed: the column stays '' for traffic that did not
+		// arrive on a dashboard key (master key, or a dashboard JWT acting through
+		// the playground). Readers must treat '' as "not a dashboard key" rather
+		// than inferring a name, and there is no backfill — key identity was never
+		// recorded before this column existed, so historical rows are unknowns, not
+		// anonymous traffic.
+		//
+		// The id is the stable half of settings["api_keys"]; `name` is a label the
+		// operator can edit, so it is resolved at read time, not copied here.
+		`ALTER TABLE request_logs ADD COLUMN key_id TEXT DEFAULT ''`,
+		`CREATE INDEX IF NOT EXISTS idx_request_logs_key_id ON request_logs(key_id, created_at)`,
 		// Diagnosed account state, for the dashboard to surface next to the
 		// enable/disable control. `last_error_code`/`last_error_at`/`last_error_model`
 		// record the most recent UPSTREAM-CODE refusal, and `credit_limit_hits` counts
