@@ -1502,7 +1502,19 @@ retryPass:
 					}
 					continue
 				}
-				breaker.Failure()
+				// A rate limit is not a health failure. The upstream answered —
+				// it read the request and asked for a pause — so counting it
+				// against the account made a throughput problem look like an
+				// outage: three 429s in a row opened the breaker and every other
+				// request for the next cooldown got a 503 while the account was
+				// demonstrably serving 200s. Measured on production 2026-12-24
+				// (Baruna 449f22eb): 945 such 503s in 20 episodes, with 222
+				// requests answered 200 during the same windows.
+				//
+				// The 429 response, its Retry-After and any reset hint still flow
+				// to the client unchanged; this only stops the breaker from
+				// reading throttling as account death.
+				breaker.Backoff()
 				// B1 classified: the 429 body may say something the classifier
 				// recognises (e.g. "quota exceeded", "overloaded"); an unmatched
 				// body keeps the pool's default 60s cooldown. lastErr carries the
