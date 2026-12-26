@@ -278,14 +278,18 @@ func (d *Discoverer) syncOne(conn map[string]any) (*SyncResult, error) {
 		count++
 	}
 
-	// Update connection metadata. sync_error/sync_error_at are cleared here:
-	// the contract is that a stale error never outlives the condition that
-	// caused it, so a success wipes the previous failure.
+	// Update connection metadata. sync_error is cleared here — a stale error
+	// message must never outlive the condition that caused it. sync_error_at is
+	// deliberately KEPT, because the two columns answer different questions:
+	// sync_error says "is this account broken right now", sync_error_at says
+	// "when did it last break". An operator debugging a flapping upstream wants
+	// both; wiping the timestamp would erase the history of a connection that
+	// fails every few hours just because one sync happened to succeed.
 	if _, err := d.db.Conn().Exec(
 		`UPDATE connections
 		    SET models_count = ?, last_sync = datetime('now', 'localtime'),
 		        last_sync_at = datetime('now', 'localtime'),
-		        sync_error = NULL, sync_error_at = NULL
+		        sync_error = NULL
 		  WHERE id = ?`,
 		count, cid,
 	); err != nil {

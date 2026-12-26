@@ -82,8 +82,11 @@ func TestSyncFailureIsRecorded(t *testing.T) {
 	}
 }
 
-// TestSyncSuccessClearsPreviousError guards the other half of the contract: a
-// stale error must never outlive the condition that caused it.
+// TestSyncSuccessClearsPreviousError guards the contract between the two
+// columns: the MESSAGE must not outlive the condition that caused it, while the
+// TIMESTAMP stays as the history of when the connection last broke. A flapping
+// upstream needs both facts — clearing the timestamp too would erase evidence
+// of a connection that fails every few hours just because one sync succeeded.
 func TestSyncSuccessClearsPreviousError(t *testing.T) {
 	database, err := db.Open(":memory:")
 	if err != nil {
@@ -126,13 +129,31 @@ func TestSyncSuccessClearsPreviousError(t *testing.T) {
 	if syncError != "" {
 		t.Errorf("sync_error = %q, want cleared after a successful sync", syncError)
 	}
-	if syncErrorAt != "" {
-		t.Errorf("sync_error_at = %q, want cleared after a successful sync", syncErrorAt)
-	}
 	if lastSync == "" {
 		t.Error("last_sync must be set on success")
 	}
 	if lastSyncAt == "" {
 		t.Error("last_sync_at must be set on success")
 	}
+	// The failure timestamp is HISTORY and must survive the success. Losing it
+	// would make a connection that broke an hour ago look like it never broke.
+	if syncErrorAt == "" {
+		t.Error("sync_error_at must be kept as history after a successful sync; it records when the connection last broke")
+	}
+	if result := recoveryErrorAt(t, database, cid); result == "" {
+		t.Error("sync_error_at must still be readable after the error message was cleared")
+	}
+}
+
+// recoveryErrorAt re-reads sync_error_at on its own so the assertion above cannot
+// pass merely because readSyncState scanned a zero value.
+func recoveryErrorAt(t *testing.T, database *db.DB, id string) string {
+	t.Helper()
+	var v string
+	if err := database.Conn().QueryRow(
+		`SELECT COALESCE(sync_error_at,'') FROM connections WHERE id = ?`, id,
+	).Scan(&v); err != nil {
+		t.Fatalf("re-read sync_error_at: %v", err)
+	}
+	return v
 }

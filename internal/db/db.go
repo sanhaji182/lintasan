@@ -350,8 +350,10 @@ func (d *DB) migrate() error {
 		// last_sync_at is written on BOTH outcomes so "when did we last try" is
 		// answerable even for a connection that has never succeeded; last_sync
 		// keeps its original success-only meaning for backward compatibility.
-		// sync_error is cleared by the next SUCCESSFUL sync, so a stale error can
-		// never outlive the condition that caused it.
+		// sync_error is cleared by the next SUCCESSFUL sync (a stale message must
+		// not outlive the condition that caused it), while sync_error_at is KEPT
+		// as history: "is it broken now" and "when did it last break" are
+		// different questions and a flapping upstream needs both.
 		`ALTER TABLE connections ADD COLUMN last_sync_at TEXT DEFAULT NULL`,
 		`ALTER TABLE connections ADD COLUMN sync_error TEXT DEFAULT NULL`,
 		`ALTER TABLE connections ADD COLUMN sync_error_at TEXT DEFAULT NULL`,
