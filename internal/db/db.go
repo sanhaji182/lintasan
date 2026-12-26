@@ -331,6 +331,30 @@ func (d *DB) migrate() error {
 		// policy leaves that account in its normal priority order.
 		`ALTER TABLE connections ADD COLUMN subscription_ends_at TEXT DEFAULT NULL`,
 		`ALTER TABLE connections ADD COLUMN subscription_checked_at TEXT DEFAULT NULL`,
+		// Model-sync outcome, kept separate from last_error_code ON PURPOSE.
+		//
+		// last_error_code/at/model above record the most recent UPSTREAM-CODE
+		// refusal of a truncated/expired account and are written by three other
+		// code paths (proxy_advantage, antigravity_wiring, qoder_quota). Discovery
+		// failures are a different kind of fact: "the catalogue could not be
+		// fetched". Folding them into last_error_code would make one column mean
+		// two things and would also break model_health.go's documented invariant
+		// that the request path never writes it.
+		//
+		// Before these columns, a failed sync left NO trace at all: last_sync was
+		// only written on success, so a connection that failed every sync looked
+		// byte-identical to one that had never been synced (measured 2026-12-26 on
+		// a 402-insufficient_credit connection: sync returned HTTP 502 with a clear
+		// error while the row stayed NULL|NULL|NULL|0).
+		//
+		// last_sync_at is written on BOTH outcomes so "when did we last try" is
+		// answerable even for a connection that has never succeeded; last_sync
+		// keeps its original success-only meaning for backward compatibility.
+		// sync_error is cleared by the next SUCCESSFUL sync, so a stale error can
+		// never outlive the condition that caused it.
+		`ALTER TABLE connections ADD COLUMN last_sync_at TEXT DEFAULT NULL`,
+		`ALTER TABLE connections ADD COLUMN sync_error TEXT DEFAULT NULL`,
+		`ALTER TABLE connections ADD COLUMN sync_error_at TEXT DEFAULT NULL`,
 		// Performance indexes for analytics, usage, cache expiry, audit, and webhooks.
 		`CREATE INDEX IF NOT EXISTS idx_request_logs_provider ON request_logs(provider)`,
 		`CREATE INDEX IF NOT EXISTS idx_request_logs_model ON request_logs(model)`,

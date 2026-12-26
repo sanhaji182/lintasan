@@ -2604,6 +2604,15 @@
                           ⚠ {conn.credit_limit_hits} credit
                         </span>
                       {/if}
+
+                      {#if conn.sync_error}
+                        <span
+                          class="badge conn-sync-error"
+                          title="Model sync failed at {conn.sync_error_at || conn.last_sync_at || 'unknown time'}: {conn.sync_error}. No models were fetched, so this account serves nothing until a sync succeeds."
+                        >
+                          sync failed
+                        </span>
+                      {/if}
                     </div>
 
                     <!-- Explicit Test button & Active toggle per key -->
@@ -4418,6 +4427,14 @@
     padding: 1px 6px;
     background: rgba(245, 158, 11, 0.12);
     color: #b45309;
+    flex-shrink: 0;
+    cursor: help;
+  }
+  .conn-sync-error {
+    font-size: 10px;
+    padding: 1px 6px;
+    background: rgba(239, 68, 68, 0.12);
+    color: #dc2626;
     flex-shrink: 0;
     cursor: help;
   }

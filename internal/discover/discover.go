@@ -220,6 +220,24 @@ func (d *Discoverer) syncOne(conn map[string]any) (*SyncResult, error) {
 
 	models, err := d.fetchModelsFromProvider(conn)
 	if err != nil {
+		// Persist the failure. Before this, a failing sync left the row
+		// untouched, so "catalogue could not be fetched" was indistinguishable
+		// from "never synced" in the dashboard, and the only evidence lived in
+		// an HTTP response nobody kept. last_sync_at is written here as well so
+		// "last attempt" is answerable for a connection that has never
+		// succeeded. last_sync keeps its success-only meaning.
+		msg := err.Error()
+		if len(msg) > 500 {
+			msg = msg[:500]
+		}
+		if _, uerr := d.db.Conn().Exec(
+			`UPDATE connections
+			    SET last_sync_at = datetime('now', 'localtime'),
+			        sync_error = ?, sync_error_at = datetime('now', 'localtime')
+			  WHERE id = ?`, msg, cid,
+		); uerr != nil {
+			return nil, fmt.Errorf("record sync failure for %s: %w", cid, uerr)
+		}
 		return &SyncResult{
 			ConnectionID: cid,
 			Name:         cname,
@@ -260,9 +278,15 @@ func (d *Discoverer) syncOne(conn map[string]any) (*SyncResult, error) {
 		count++
 	}
 
-	// Update connection metadata.
+	// Update connection metadata. sync_error/sync_error_at are cleared here:
+	// the contract is that a stale error never outlives the condition that
+	// caused it, so a success wipes the previous failure.
 	if _, err := d.db.Conn().Exec(
-		`UPDATE connections SET models_count = ?, last_sync = datetime('now', 'localtime') WHERE id = ?`,
+		`UPDATE connections
+		    SET models_count = ?, last_sync = datetime('now', 'localtime'),
+		        last_sync_at = datetime('now', 'localtime'),
+		        sync_error = NULL, sync_error_at = NULL
+		  WHERE id = ?`,
 		count, cid,
 	); err != nil {
 		return nil, fmt.Errorf("update connection metadata: %w", err)
