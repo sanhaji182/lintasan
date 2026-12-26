@@ -277,7 +277,7 @@ func (s *Server) handleModelsCatalog(w http.ResponseWriter, r *http.Request) {
 
 // Connections CRUD
 func (s *Server) handleGetConnections(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.Conn().Query(`SELECT id, name, base_url, api_key, COALESCE(oauth_provider,''), format, is_active, priority, models_count, created_at, COALESCE(pool_id,''), COALESCE(chat_path,''), COALESCE(provider_kind,'llm'), COALESCE(subscription_ends_at,''), credit_limit_hits FROM connections ORDER BY provider_kind, priority DESC, created_at DESC`)
+	rows, err := s.db.Conn().Query(`SELECT id, name, base_url, api_key, COALESCE(oauth_provider,''), format, is_active, priority, models_count, created_at, COALESCE(pool_id,''), COALESCE(chat_path,''), COALESCE(provider_kind,'llm'), COALESCE(subscription_ends_at,''), credit_limit_hits, COALESCE(last_sync_at,''), COALESCE(sync_error,''), COALESCE(sync_error_at,'') FROM connections ORDER BY provider_kind, priority DESC, created_at DESC`)
 	if err != nil {
 		http.Error(w, `{"error":"failed to query connections"}`, http.StatusInternalServerError)
 		return
@@ -308,14 +308,21 @@ func (s *Server) handleGetConnections(w http.ResponseWriter, r *http.Request) {
 		// stays a human act through is_active.
 		SubscriptionEndsAt string `json:"subscription_ends_at,omitempty"`
 		CreditLimitHits    int    `json:"credit_limit_hits,omitempty"`
-		LongRunning        bool   `json:"long_running,omitempty"`
-		ProjectScoped      bool   `json:"project_scoped,omitempty"`
+		// Model-sync outcome. LastSyncAt is written on BOTH outcomes (so a row
+		// that has never succeeded is still distinguishable from one never
+		// attempted); SyncError is non-empty only while the last attempt failed
+		// and is cleared by the next success.
+		LastSyncAt    string `json:"last_sync_at,omitempty"`
+		SyncError     string `json:"sync_error,omitempty"`
+		SyncErrorAt   string `json:"sync_error_at,omitempty"`
+		LongRunning   bool   `json:"long_running,omitempty"`
+		ProjectScoped bool   `json:"project_scoped,omitempty"`
 	}
 
 	var conns []ConnResponse
 	for rows.Next() {
 		var c ConnResponse
-		if err := rows.Scan(&c.ID, &c.Name, &c.BaseURL, &c.APIKey, &c.OAuthProvider, &c.Format, &c.IsActive, &c.Priority, &c.ModelsCount, &c.CreatedAt, &c.PoolID, &c.ChatPath, &c.ProviderKind, &c.SubscriptionEndsAt, &c.CreditLimitHits); err != nil {
+		if err := rows.Scan(&c.ID, &c.Name, &c.BaseURL, &c.APIKey, &c.OAuthProvider, &c.Format, &c.IsActive, &c.Priority, &c.ModelsCount, &c.CreatedAt, &c.PoolID, &c.ChatPath, &c.ProviderKind, &c.SubscriptionEndsAt, &c.CreditLimitHits, &c.LastSyncAt, &c.SyncError, &c.SyncErrorAt); err != nil {
 			continue
 		}
 		c.SupportsStreaming = true
