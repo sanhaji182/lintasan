@@ -8,6 +8,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/sanhaji182/lintasan-go/internal/provider"
 )
 
 // RateWindow represents a usage window (5h, weekly, daily, etc.)
@@ -664,10 +666,14 @@ func fetchGenericBalance(apiKey, baseURL, format string) BalanceInfo {
 func fetchGenericRateLimits(apiKey, baseURL, providerType string) BalanceInfo {
 	base := strings.TrimRight(baseURL, "/")
 
-	// Try /v1/models endpoint
+	// Try /v1/models endpoint. JoinUpstreamPath keeps a versioned base
+	// ("https://api.x.ai/v1") from producing "/v1/v1/models" — the same doubled
+	// segment that returned 404 from upstream and made the connection look
+	// disconnected in the balance/rate-limit probe. An already-complete
+	// ".../models" URL is left alone.
 	modelsURL := base
 	if !strings.HasSuffix(base, "/v1/models") && !strings.HasSuffix(base, "/models") {
-		modelsURL = base + "/v1/models"
+		modelsURL = provider.JoinUpstreamPath(base, "/v1/models")
 	}
 
 	req, _ := http.NewRequest("GET", modelsURL, nil)

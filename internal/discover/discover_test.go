@@ -363,3 +363,76 @@ func TestFetchModelsFromProvider_UsesOAuthCredential(t *testing.T) {
 		t.Fatalf("models = %+v, want oauth-model", models)
 	}
 }
+
+// TestFetchModelsFromProvider_VersionedBaseIsNotDoubled locks the xAI OAuth
+// shape: the provisioned connection stores base_url="https://api.x.ai/v1" AND
+// models_path="/v1/models". Naive concatenation produced
+// "https://api.x.ai/v1/v1/models", which upstream answers 404, leaving the
+// provider with models_count=0 and unusable. The join must yield exactly
+// "/v1/models" (verified live: 200 with 12 models).
+func TestFetchModelsFromProvider_VersionedBaseIsNotDoubled(t *testing.T) {
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"data": []map[string]any{{"id": "grok-4.7", "name": "Grok 4.7"}},
+		})
+	}))
+	defer server.Close()
+
+	d := NewDiscoverer(nil)
+	conn := map[string]any{
+		"base_url":       server.URL + "/v1", // already carries the version segment
+		"models_path":    "/v1/models",       // and so does the path
+		"format":         "openai",
+		"oauth_provider": "xai",
+	}
+	models, err := d.fetchModelsFromProvider(conn)
+	if err != nil {
+		t.Fatalf("versioned base_url must not double the version segment, got error: %v (requested path %q)", err, gotPath)
+	}
+	if gotPath != "/v1/models" {
+		t.Fatalf("upstream path = %q, want %q", gotPath, "/v1/models")
+	}
+	if len(models) != 1 || models[0].ID != "grok-4.7" {
+		t.Fatalf("models = %+v, want grok-4.7", models)
+	}
+}
+
+// TestFetchModelsFromProvider_BareBaseKeepsVersionSegment is the other half of
+// the contract: a bare-host base_url must still target /v1/models. Trimming
+// unconditionally would silently downgrade to "/models".
+func TestFetchModelsFromProvider_BareBaseKeepsVersionSegment(t *testing.T) {
+	var gotPath string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.Path
+		if r.URL.Path != "/v1/models" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "model-1"}}})
+	}))
+	defer server.Close()
+
+	d := NewDiscoverer(nil)
+	models, err := d.fetchModelsFromProvider(map[string]any{
+		"base_url":    server.URL, // bare host, no version segment
+		"models_path": "/v1/models",
+		"format":      "openai",
+	})
+	if err != nil {
+		t.Fatalf("bare base_url must keep the version segment, got error: %v (requested path %q)", err, gotPath)
+	}
+	if gotPath != "/v1/models" {
+		t.Fatalf("upstream path = %q, want %q", gotPath, "/v1/models")
+	}
+	if len(models) != 1 || models[0].ID != "model-1" {
+		t.Fatalf("models = %+v, want model-1", models)
+	}
+}

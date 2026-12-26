@@ -2216,7 +2216,12 @@ func (p *ProxyHandler) doUpstream(r *http.Request, conn *Connection, body []byte
 	if chatPath == "" {
 		chatPath = "/v1/chat/completions"
 	}
-	upstreamURL := strings.TrimRight(conn.BaseURL, "/") + chatPath
+	// JoinUpstreamPath, not naive concatenation. Presets store base_url with the
+	// version segment ("https://api.x.ai/v1") while chat_path repeats it
+	// ("/v1/chat/completions"), so concatenation produced
+	// "https://api.x.ai/v1/v1/chat/completions" → 404 upstream (verified live:
+	// the corrected URL answers 200). A bare-host base_url is left untouched.
+	upstreamURL := provider.JoinUpstreamPath(conn.BaseURL, chatPath)
 
 	// Format translation: OpenAI body → commandcode body
 	requestBody := body
