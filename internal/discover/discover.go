@@ -11,6 +11,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/sanhaji182/lintasan-go/internal/db"
+	"github.com/sanhaji182/lintasan-go/internal/provider"
 )
 
 // ModelInfo is a lightweight model descriptor returned by provider /v1/models.
@@ -325,7 +326,10 @@ func (d *Discoverer) fetchModelsFromProvider(conn map[string]any) ([]ModelInfo, 
 		modelsPath = "/v1/models"
 	}
 
-	url := strings.TrimRight(baseURL, "/") + modelsPath
+	// provider.JoinUpstreamPath, not naive concatenation: a base_url that already
+	// carries the version segment (e.g. "https://api.x.ai/v1") would otherwise
+	// produce "/v1/v1/models" and a 404 from the upstream.
+	url := provider.JoinUpstreamPath(baseURL, modelsPath)
 
 	req, err := http.NewRequest(http.MethodGet, url, nil)
 	if err != nil {

@@ -71,7 +71,12 @@ func (d *DefaultProvider) Prepare(ctx context.Context, req *Request, conn *ConnC
 	}
 
 	return &UpstreamRequest{
-		URL:    strings.TrimRight(conn.BaseURL, "/") + chatPath,
+		// JoinUpstreamPath, not naive concatenation: catalogue presets (xai, and
+		// every OpenAI-style entry) store base_url WITH the version segment
+		// ("https://api.x.ai/v1") while chat_path also carries "/v1/...", so
+		// concatenation produced "/v1/v1/chat/completions" — HTTP 404 upstream,
+		// verified live. Non-versioned bases are unchanged by the helper.
+		URL:    JoinUpstreamPath(conn.BaseURL, chatPath),
 		Method: http.MethodPost,
 		Header: h,
 		Body:   req.Body, // passthrough: already canonical OpenAI
