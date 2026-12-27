@@ -77,8 +77,18 @@ func TestFindAlternateConnectionsForModel_NoSQLitePoolDeadlock(t *testing.T) {
 
 	select {
 	case got := <-done:
-		if len(got.conns) != 2 {
-			t.Fatalf("alternates = %d, want 2", len(got.conns))
+		// The deadlock coverage is the OAuth row itself: applyConnectionAuth
+		// resolves a credential (a nested DB call) while scanning. What changed
+		// is the RESULT SET: that row has no static key and no OAuth session, so
+		// it can never authenticate and is now filtered out of the candidate
+		// list — leaving the one plain connection. Expecting 2 here would mean
+		// asserting that a credential-less OAuth connection stays routable,
+		// which is the 2026-12-26 outage.
+		if len(got.conns) != 1 {
+			t.Fatalf("alternates = %d, want 1 (the plain connection; the credential-less OAuth row must be filtered)", len(got.conns))
+		}
+		if got.conns[0].ID != "plain-1" {
+			t.Fatalf("alternates[0] = %q, want plain-1", got.conns[0].ID)
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("findAlternateConnectionsForModel deadlocked on the SQLite pool " +

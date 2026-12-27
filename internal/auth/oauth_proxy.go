@@ -70,6 +70,15 @@ func (m *OAuthManager) ResolveUpstreamCredentialFull(provider string, oauthIdeEn
 		// so the rotation stays on the account it picked.
 		if sess.RefreshToken != "" &&
 			(!sess.ExpiresAt.IsZero() && time.Until(sess.ExpiresAt) < oauthRefreshSkew) {
+			// A 'restricted' row is only here because pickOAuthSession's revival
+			// fallback offered it; the refresh is a PROBE of whether the gate
+			// lifted. Throttle it: without this, every request (and every
+			// catalogue/resolvability check) would hammer the provider's token
+			// endpoint with an account that already told us it is gated.
+			restrictedProbe := sess.Status == SessionStatusRestricted
+			if restrictedProbe && oauthSessionInCooldown(provider, sess.ID, time.Now()) {
+				continue
+			}
 			if err := m.refreshOAuthSession(sess); err == nil {
 				if fresh, ferr := m.sessionByID(sess.ID); ferr == nil && fresh != nil {
 					sess = fresh
@@ -77,6 +86,13 @@ func (m *OAuthManager) ResolveUpstreamCredentialFull(provider string, oauthIdeEn
 			} else if !sess.ExpiresAt.IsZero() && time.Now().After(sess.ExpiresAt) {
 				// This account is unusable, but another account may be healthy.
 				_ = m.markSessionExpiredByID(sess.ID)
+				if restrictedProbe {
+					// Keep the cooldown for the failed probe. The row stays
+					// 'restricted' (markSessionExpiredByID only touches 'active'),
+					// so the operator still sees it as gated, but we stop
+					// re-probing it on every single request.
+					m.markOAuthAccountFailed(provider, sess.ID, false)
+				}
 				continue
 			}
 		} else if sess.RefreshToken == "" && !sess.ExpiresAt.IsZero() && time.Now().After(sess.ExpiresAt) {
@@ -143,6 +159,11 @@ func (m *OAuthManager) sessionByID(id string) (*OAuthSession, error) {
 	return &s, nil
 }
 
+// refreshSessionFn performs the provider token refresh. It is a variable so a
+// test can force the "provider refuses renewal" path without network I/O — the
+// gated-account branch is the one that must never be taken on faith.
+var refreshSessionFn = refreshOAuthProvider
+
 // refreshOAuthSession refreshes ONE session (the account the pool picked),
 // preserving its identity so rotation state and health stay attached to the
 // right account. Returns an error when the provider has no refresh path or the
@@ -154,7 +175,7 @@ func (m *OAuthManager) refreshOAuthSession(sess *OAuthSession) error {
 	if strings.TrimSpace(sess.RefreshToken) == "" {
 		return fmt.Errorf("no refresh token for session %s", sess.ID)
 	}
-	tok, expiresAt, err := refreshOAuthProvider(sess.Provider, sess.RefreshToken)
+	tok, expiresAt, err := refreshSessionFn(sess.Provider, sess.RefreshToken)
 	if err != nil {
 		return err
 	}

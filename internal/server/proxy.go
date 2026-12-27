@@ -862,6 +862,38 @@ func (p *ProxyHandler) HandleChatCompletions(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// A connection wired to an OAuth provider with no static key and no mintable
+	// token cannot answer: the upstream would 401 with no credentials at all.
+	// Dropped BEFORE the load-balancer pick so a dead account cannot win it.
+	// Applied here (every request, every route kind) as well as in the
+	// catalogue, because advertising and routing must agree — the outage of
+	// 2026-12-26 was exactly that disagreement.
+	candidates, credentialless := p.dropCredentiallessOAuth(candidates)
+	if len(candidates) == 0 && len(credentialless) > 0 {
+		// findConnectionForModel returns exactly ONE connection (ORDER BY priority
+		// DESC LIMIT 1), so dropping the dead winner can leave the list empty even
+		// when another provider serves the very same model. Widen to the untried
+		// accounts first — this is the same helper the 401/403 failover path uses,
+		// with the same untried-ids guard, and it applies the credential rule
+		// itself. Only when nothing is left does the request fail, and then it
+		// fails with the real reason.
+		candidates = p.findAlternateConnectionsForModel(model, credentialless)
+	}
+	if len(candidates) == 0 {
+		// Every route for this model is an OAuth connection with no credential.
+		// Say that, with the required action — the alternative is a 404 "no
+		// route" for a model that IS wired, which is the class of lie this
+		// whole change exists to remove.
+		lastErr := fmt.Sprintf("no usable OAuth credential for model %s (connection %s needs a sign-in)",
+			model, strings.Join(credentialless, ","))
+		p.logRequest(model, strings.Join(credentialless, ","), "", "", http.StatusUnauthorized, 0, 0, 0, false, lastErr, taskClass, modeLabel, apiKeyIDFromContext(r))
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnauthorized)
+		fmt.Fprintf(w, `{"error":{"message":"all routes failed","details":%q,"code":%q}}`,
+			lastErr, antigravityReauthCode)
+		return
+	}
+
 	// Use load balancer to pick best connection from candidates (only for single model routes, not combos)
 	if comboName == "" {
 		if lbConn, lbErr := p.lb.Pick(); lbErr == nil && lbConn != nil {
@@ -1128,6 +1160,9 @@ retryPass:
 			if rerr != nil || len(fresh) == 0 {
 				break retryPass
 			}
+			// Same eligibility rule as the first pass: a fresh resolution must not
+			// resurrect a connection that cannot authenticate.
+			fresh = p.filterCredentiallessOAuth(fresh)
 			if freshCombo != "" && freshCombo != comboName {
 				// Combo definition changed mid-request; keep the original
 				// resolution to avoid surprising route swaps.
@@ -1540,6 +1575,30 @@ retryPass:
 				lastErr = string(b)
 				lastStatusCode = resp.StatusCode
 				resp.Body.Close()
+
+				// A 403 saying the MODEL refused this prompt's content is a fact
+				// about the request, not about the account. Attributing it to the
+				// account used to mark a healthy session 'restricted' forever —
+				// measured 2026-12-26: one content refusal ("I'm sorry, I can't
+				// help with that request.") cost a full day of 401/503 on
+				// oauth-xai. Answer the caller with the upstream body verbatim:
+				// no account rejection, no breaker failure, no failover to a
+				// provider that would refuse the same content, and no retry
+				// (re-sending the prompt upstream just spends another call).
+				// See content_refusal.go.
+				if isRequestScopedRefusal(resp.StatusCode, b) {
+					p.logRequest(candidateModel, conn.ID, conn.Name, conn.oauthSessionID, resp.StatusCode, time.Since(start).Milliseconds(), 0, 0, false, lastErr, taskClass, modeLabel, keyID)
+					breaker.Success()
+					if ct := resp.Header.Get("Content-Type"); ct != "" {
+						w.Header().Set("Content-Type", ct)
+					} else {
+						w.Header().Set("Content-Type", "application/json")
+					}
+					w.Header().Set("X-Lintasan-Request-Refused", conn.ID)
+					w.WriteHeader(resp.StatusCode)
+					_, _ = w.Write(b)
+					return
+				}
 
 				// Attribute this hard auth rejection to the exact OAuth account
 				// selected for this request. Non-OAuth connections are a no-op.
@@ -3325,7 +3384,9 @@ func (p *ProxyHandler) connectionsForModelAndProvider(model, providerID string) 
 	for _, c := range out {
 		p.applyConnectionAuth(c)
 	}
-	return out
+	// Combo model entries scope by provider, so this is a routing candidate list
+	// and must obey the same credential rule as every other one.
+	return p.filterCredentiallessOAuth(out)
 }
 
 func (p *ProxyHandler) connectionsForModelAndIDs(model string, ids []string) []*Connection {
@@ -3363,7 +3424,9 @@ func (p *ProxyHandler) connectionsForModelAndIDs(model string, ids []string) []*
 	for _, c := range out {
 		p.applyConnectionAuth(c)
 	}
-	return out
+	// Same rule for the explicit-id path: it is how model-level fallbacks and
+	// pinned combo entries resolve their candidates.
+	return p.filterCredentiallessOAuth(out)
 }
 
 // isSyntheticOrMotivationalResponse detects dummy motivational quotes returned
@@ -3567,7 +3630,11 @@ func (p *ProxyHandler) findAlternateConnectionsForModel(model string, excludeIDs
 		return nil
 	}
 	defer rows.Close()
-	return p.scanConnections(rows)
+	// Failover alternates must obey the same credential rule as the first pass:
+	// appending a connection that cannot mint a token just moves the 401 one
+	// candidate later and burns the breaker on the way. Sign-in state is the
+	// operator's to fix; routing must not keep re-discovering it.
+	return p.filterCredentiallessOAuth(p.scanConnections(rows))
 }
 
 func (p *ProxyHandler) getFirstConnection() (*Connection, error) {
