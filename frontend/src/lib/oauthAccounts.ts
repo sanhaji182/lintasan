@@ -153,7 +153,7 @@ export function healthDescription(health: string): string {
     case 'expiring':
       return 'Usable, but the token is close to expiry. Refresh or reconnect soon.';
     case 'restricted':
-      return 'The provider has gated this account. Requests may be refused.';
+      return 'The provider gated this account, or a request was refused. Lintasan retries automatically once the token refreshes; reconnect only if this does not clear.';
     case 'expired':
       return 'The token has expired. Reconnect to use it again.';
     case 'revoked':
