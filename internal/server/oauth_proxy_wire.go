@@ -1,8 +1,10 @@
 package server
 
 import (
+	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -34,6 +36,75 @@ func (p *ProxyHandler) connectionHasResolvableOAuthCredential(conn *Connection) 
 		return false
 	}
 	return strings.TrimSpace(cred.Token) != ""
+}
+
+// oauthCredentialMissing reports whether a connection has NO credential at all:
+// it is wired to an OAuth provider, carries no static api_key, and the auth
+// overlay could not mint a token for it.
+//
+// This is deliberately NOT connectionHasResolvableOAuthCredential. That helper
+// ASKS the OAuth manager, which round-robins the pool cursor and may refresh a
+// token — correct for "should this be advertised?", wrong on the request hot
+// path, where it would both cost a DB round-trip per candidate and advance the
+// rotation once per check. By the time routing holds a *Connection, the overlay
+// (applyConnectionAuth) has already run: it overwrites APIKey with the OAuth
+// token on success and leaves the static key untouched on failure. So "APIKey is
+// still empty" is exactly "neither a static key nor an OAuth token exists".
+//
+// A connection in this state cannot serve anything. Routing to it used to be the
+// first link of the measured 2026-12-26 outage: no credential → upstream 401
+// unauthenticated:no-credentials → repeated failures → breaker open → a day of
+// 503s for a connection that never had a chance of answering.
+func oauthCredentialMissing(conn *Connection) bool {
+	if conn == nil || strings.TrimSpace(conn.OAuthProvider) == "" {
+		return false
+	}
+	return strings.TrimSpace(conn.APIKey) == ""
+}
+
+// dropCredentiallessOAuth removes candidates that provably cannot authenticate
+// and reports which ones it removed, so the caller can explain the empty result
+// instead of turning it into a misleading 404 "no route".
+//
+// It always drops. An earlier version preserved the list when every candidate
+// was credential-less, "so the operator still sees why nothing answered" — but
+// findConnectionForModel returns exactly ONE connection, so in the production
+// shape (a single dead OAuth account) that guard re-admitted the very connection
+// this exists to skip, and the upstream 401 came back. The explanation now comes
+// from the caller's dedicated no-credential branch, which names the connection
+// and the required action.
+func (p *ProxyHandler) dropCredentiallessOAuth(candidates []*Connection) ([]*Connection, []string) {
+	if len(candidates) == 0 {
+		return candidates, nil
+	}
+	kept := make([]*Connection, 0, len(candidates))
+	var dropped []string
+	for _, c := range candidates {
+		if oauthCredentialMissing(c) {
+			dropped = append(dropped, c.ID)
+			continue
+		}
+		kept = append(kept, c)
+	}
+	if len(candidates) > 0 && len(dropped) == 0 {
+		return candidates, nil
+	}
+	if len(dropped) > 0 {
+		// One line per resolution, not per candidate: this is the operator-facing
+		// "an account needs a sign-in" signal, and the only trace that a wired
+		// connection was skipped instead of tried.
+		fmt.Fprintf(os.Stderr, "[routing] skipping %d OAuth connection(s) with no resolvable credential: %s\n",
+			len(dropped), strings.Join(dropped, ","))
+	}
+	return kept, dropped
+}
+
+// filterCredentiallessOAuth is the fire-and-forget form used on internal
+// candidate lists (failover alternates, combo pools, model fallbacks) where an
+// empty result is handled by the existing exhausted-routes path anyway.
+func (p *ProxyHandler) filterCredentiallessOAuth(candidates []*Connection) []*Connection {
+	kept, _ := p.dropCredentiallessOAuth(candidates)
+	return kept
 }
 
 // shouldOfferInModelCatalog decides whether a connection's advertised models

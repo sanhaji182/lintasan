@@ -91,7 +91,18 @@ func (m *OAuthManager) pickOAuthSession(provider string) (*OAuthSession, error) 
 		if errExp == nil && len(expSessions) > 0 {
 			sessions = expSessions
 		} else {
-			return nil, nil
+			// Second fallback: a 'restricted' row whose token is stale but which
+			// still holds a refresh token. One content-refusal 403 used to make
+			// that account permanently unusable; the refresh in
+			// ResolveUpstreamCredentialFull is the actual probe, and it flips the
+			// row back to 'active' on success. See
+			// listRestrictedSessionsWithRefresh for the measured incident.
+			resSessions, errRes := m.listRestrictedSessionsWithRefresh(provider)
+			if errRes == nil && len(resSessions) > 0 {
+				sessions = resSessions
+			} else {
+				return nil, nil
+			}
 		}
 	}
 
@@ -153,6 +164,63 @@ func (m *OAuthManager) listExpiredSessionsWithRefresh(provider string) ([]OAuthS
 		 FROM oauth_sessions WHERE provider = ? AND status = 'expired' AND refresh_token != ''
 		 ORDER BY datetime(created_at) DESC, id ASC`,
 		provider,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []OAuthSession
+	for rows.Next() {
+		var s OAuthSession
+		var access, refresh, expiresAt, createdAt, flowMeta sql.NullString
+		if err := rows.Scan(&s.ID, &s.Provider, &access, &refresh, &expiresAt, &s.Status, &createdAt, &flowMeta); err != nil {
+			return nil, err
+		}
+		s.AccessToken = access.String
+		s.RefreshToken = refresh.String
+		s.FlowMeta = flowMeta.String
+		if expiresAt.String != "" {
+			s.ExpiresAt, _ = time.Parse(time.RFC3339, expiresAt.String)
+		}
+		s.CreatedAt = createdAt.String
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// listRestrictedSessionsWithRefresh returns sessions the pool marked 'restricted'
+// whose access token is already past expiry and that still carry a refresh token.
+//
+// WHY THIS EXISTS — a restricted row used to be terminal.
+//
+// 'restricted' is set by MarkOAuthAccountRejected(hard=true) on an upstream
+// 401/403, and NOTHING in the codebase ever wrote it back to 'active'. The
+// account was therefore dead until a human signed in again, even when the row
+// still held a perfectly good refresh token. Measured in production on
+// 2026-12-26 (oauth-xai, conn 4ac8c146): ONE 403 whose body was a content
+// refusal — {"code":"permission-denied","error":"I'm sorry, I can't help with
+// that request."} — flipped the only account to restricted. From that moment
+// every request resolved to no credential, answered 401
+// unauthenticated:no-credentials, and after three of those the per-connection
+// breaker opened and served 503s for a day (48× 401 + 87× 503) until someone
+// noticed. A content refusal says nothing about the account: the same account
+// answered 200 forty seconds earlier.
+//
+// The refresh itself is the probe, which is why revival is gated on the token
+// being STALE: refreshOAuthSession either mints a working token (the account is
+// healthy again, status -> 'active') or fails (the account really is gated, and
+// the row stays 'restricted'). A live-but-refused account is therefore not
+// re-probed on every request, and a genuinely gated one costs one refresh per
+// cooldown window instead of a permanent outage.
+func (m *OAuthManager) listRestrictedSessionsWithRefresh(provider string) ([]OAuthSession, error) {
+	rows, err := m.db.Conn().Query(
+		`SELECT id, provider, access_token, refresh_token, expires_at, status, created_at, flow_meta
+		 FROM oauth_sessions
+		 WHERE provider = ? AND status = ? AND refresh_token != ''
+		   AND (expires_at IS NULL OR datetime(expires_at) <= datetime('now'))
+		 ORDER BY datetime(created_at) DESC, id ASC`,
+		provider, SessionStatusRestricted,
 	)
 	if err != nil {
 		return nil, err
