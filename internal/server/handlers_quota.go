@@ -48,6 +48,17 @@ func (s *Server) doBuildConnectionQuota(ctx context.Context, id, name, format, o
 	oauthLower := strings.ToLower(oauthProv)
 	baseLower := strings.ToLower(baseURL)
 
+	// X.ai OAuth billing is served by the Grok CLI proxy, not api.x.ai.
+	if oauthLower == "xai" {
+		token := apiKey
+		if s.oauthMgr != nil {
+			if active, err := s.oauthMgr.GetActiveToken("xai"); err == nil && active != "" {
+				token = active
+			}
+		}
+		return fetchXAIQuota(ctx, id, name, token)
+	}
+
 	// Case 1: Antigravity
 	if oauthLower == "antigravity" || formatLower == "antigravity" {
 		token := apiKey
@@ -411,7 +422,7 @@ func (s *Server) handleQuotaProviders(w http.ResponseWriter, r *http.Request) {
 		SELECT id, name, format, COALESCE(oauth_provider, ''), COALESCE(api_key, ''), COALESCE(base_url, ''), is_active
 		FROM connections
 		WHERE is_active = 1 AND (
-			LOWER(COALESCE(oauth_provider, '')) IN ('antigravity') OR
+			LOWER(COALESCE(oauth_provider, '')) IN ('antigravity', 'xai') OR
 			LOWER(format) IN ('antigravity', 'commandcode', 'qoder') OR
 			LOWER(base_url) LIKE '%commandcode%' OR
 			LOWER(base_url) LIKE '%openrouter%' OR
