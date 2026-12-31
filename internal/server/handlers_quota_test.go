@@ -1,10 +1,13 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+
+	"github.com/sanhaji182/lintasan-go/internal/auth"
 )
 
 func TestHandleConnectionUsageNotFound(t *testing.T) {
@@ -61,6 +64,48 @@ func TestHandleQuotaProvidersIncludesXAI(t *testing.T) {
 		}
 	}
 	t.Fatalf("x.ai connection missing from quota providers: %s", rec.Body.String())
+}
+
+func TestBuildXAIAccountQuotasFanoutAndIsolation(t *testing.T) {
+	srv, ts := newTestServer(t, nil)
+	defer ts.Close()
+	for _, row := range []struct{ id, token, status, meta string }{
+		{"quota-good", "good-token", "active", `{"email":"good@example.test"}`},
+		{"quota-bad", "bad-token", "active", `{"email":"bad@example.test"}`},
+		{"quota-revoked", "revoked-token", "revoked", `{"email":"revoked@example.test"}`},
+	} {
+		_, err := srv.db.Conn().Exec(`INSERT INTO oauth_sessions (id, provider, access_token, refresh_token, status, created_at, flow_meta) VALUES (?, 'xai', ?, '', ?, datetime('now','localtime'), ?)`, row.id, row.token, row.status, row.meta)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	srv.oauthMgr = auth.NewOAuthManager(srv.db)
+	requests := map[string]int{}
+	fetch := func(_ context.Context, connectionID, name, token string) map[string]any {
+		requests[token]++
+		if token == "bad-token" {
+			return map[string]any{"connection_id": connectionID, "name": name, "provider": "xai", "error": "HTTP 401"}
+		}
+		return map[string]any{"connection_id": connectionID, "name": name, "provider": "xai", "groups": []map[string]any{{"name": "weekly"}}}
+	}
+	got := srv.buildXAIAccountQuotasWithFetcher(httptest.NewRequest("GET", "/", nil).Context(), "xai-conn", "xAI", true, fetch)
+	accounts, ok := got["accounts"].([]map[string]any)
+	if !ok || len(accounts) != 2 {
+		t.Fatalf("accounts=%#v", got["accounts"])
+	}
+	byName := map[string]map[string]any{}
+	for _, account := range accounts {
+		byName[account["name"].(string)] = account
+	}
+	if byName["good@example.test"]["error"] != nil {
+		t.Fatalf("good account failed: %#v", byName["good@example.test"])
+	}
+	if byName["bad@example.test"]["error"] == nil {
+		t.Fatalf("bad account should report an isolated error: %#v", byName["bad@example.test"])
+	}
+	if requests["good-token"] != 1 || requests["bad-token"] != 1 || requests["revoked-token"] != 0 {
+		t.Fatalf("requests by token: %#v", requests)
+	}
 }
 
 func TestParseXAIWeeklyBilling(t *testing.T) {

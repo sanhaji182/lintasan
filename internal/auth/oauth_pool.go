@@ -123,6 +123,12 @@ func (m *OAuthManager) pickOAuthSession(provider string) (*OAuthSession, error) 
 	return &healthy[idx], nil
 }
 
+// ListActiveSessions returns every active OAuth session for a provider, newest first.
+// Access tokens are only intended for trusted server-side integrations.
+func (m *OAuthManager) ListActiveSessions(provider string) ([]OAuthSession, error) {
+	return m.listActiveSessions(provider)
+}
+
 // listActiveSessions returns every active session for a provider, newest first.
 // The ORDER BY includes id as a tiebreaker so two sessions created in the same
 // second still rotate predictably.
