@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/sanhaji182/lintasan-go/internal/antigravity"
+	"github.com/sanhaji182/lintasan-go/internal/auth"
 )
 
 type cachedProviderQuota struct {
@@ -25,6 +26,9 @@ const providerQuotaCacheTTL = 3 * time.Minute
 
 // buildConnectionQuota compiles normalized quota/usage data for any supported connection with in-memory caching.
 func (s *Server) buildConnectionQuota(ctx context.Context, id, name, format, oauthProv, apiKey, baseURL string, force bool) map[string]any {
+	if strings.EqualFold(oauthProv, "xai") {
+		return s.buildXAIAccountQuotas(ctx, id, name, force)
+	}
 	if !force && id != "" {
 		providerQuotaCache.RLock()
 		if c, ok := providerQuotaCache.data[id]; ok && time.Since(c.fetchedAt) < providerQuotaCacheTTL {
@@ -41,6 +45,89 @@ func (s *Server) buildConnectionQuota(ctx context.Context, id, name, format, oau
 		providerQuotaCache.Unlock()
 	}
 	return result
+}
+
+func (s *Server) buildXAIAccountQuotas(ctx context.Context, connectionID, connectionName string, force bool) map[string]any {
+	return s.buildXAIAccountQuotasWithFetcher(ctx, connectionID, connectionName, force, fetchXAIQuota)
+}
+
+func (s *Server) buildXAIAccountQuotasWithFetcher(ctx context.Context, connectionID, connectionName string, force bool, fetch func(context.Context, string, string, string) map[string]any) map[string]any {
+	base := map[string]any{"connection_id": connectionID, "provider": "xai"}
+	if s.oauthMgr == nil {
+		base["name"] = connectionName
+		base["error"] = "x.ai OAuth session manager is unavailable"
+		return base
+	}
+	sessions, err := s.oauthMgr.ListActiveSessions("xai")
+	if err != nil {
+		base["name"] = connectionName
+		base["error"] = "failed to load active x.ai OAuth accounts"
+		return base
+	}
+	if len(sessions) == 0 {
+		base["name"] = connectionName
+		base["error"] = "no active x.ai OAuth accounts"
+		return base
+	}
+
+	results := make([]map[string]any, len(sessions))
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 10)
+	for i, session := range sessions {
+		wg.Add(1)
+		go func(idx int, account auth.OAuthSession) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				results[idx] = map[string]any{
+					"connection_id": connectionID,
+					"account_id":    account.ID,
+					"name":          oauthAccountLabel("xai", account.FlowMeta),
+					"provider":      "xai",
+					"error":         "quota request timed out",
+				}
+				return
+			}
+			quotaID := connectionID + ":" + account.ID
+			accountName := oauthAccountLabel("xai", account.FlowMeta)
+			if accountName == "" {
+				accountName = connectionName + " · " + account.ID
+			}
+			if !force {
+				providerQuotaCache.RLock()
+				cached, ok := providerQuotaCache.data[quotaID]
+				providerQuotaCache.RUnlock()
+				if ok && time.Since(cached.fetchedAt) < providerQuotaCacheTTL {
+					result := make(map[string]any, len(cached.data)+1)
+					for key, value := range cached.data {
+						result[key] = value
+					}
+					result["account_id"] = account.ID
+					results[idx] = result
+					return
+				}
+			}
+			result := fetch(ctx, connectionID, accountName, account.AccessToken)
+			result["account_id"] = account.ID
+			if result["error"] == nil {
+				providerQuotaCache.Lock()
+				providerQuotaCache.data[quotaID] = cachedProviderQuota{data: result, fetchedAt: time.Now()}
+				providerQuotaCache.Unlock()
+			}
+			results[idx] = result
+		}(i, session)
+	}
+	wg.Wait()
+
+	providers := make([]map[string]any, 0, len(results))
+	for _, result := range results {
+		if result != nil {
+			providers = append(providers, result)
+		}
+	}
+	return map[string]any{"connection_id": connectionID, "name": connectionName, "provider": "xai", "accounts": providers, "groups": nil}
 }
 
 func (s *Server) doBuildConnectionQuota(ctx context.Context, id, name, format, oauthProv, apiKey, baseURL string, force bool) map[string]any {
@@ -474,9 +561,14 @@ func (s *Server) handleQuotaProviders(w http.ResponseWriter, r *http.Request) {
 
 	var providers []map[string]any
 	for _, res := range results {
-		if res != nil {
-			providers = append(providers, res)
+		if res == nil {
+			continue
 		}
+		if accounts, ok := res["accounts"].([]map[string]any); ok {
+			providers = append(providers, accounts...)
+			continue
+		}
+		providers = append(providers, res)
 	}
 
 	writeJSON(w, map[string]any{
