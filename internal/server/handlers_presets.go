@@ -330,6 +330,12 @@ func seedCatalogue() []Preset {
 		// supportedFormats. Ships the OpenAI chat lane (defensible); the
 		// other two wait on the transports gap.
 		{Name: "OpenCode Zen PAYG", Domain: "opencode.ai", BaseURL: "https://opencode.ai/zen/v1", Format: "openai", KeyLabel: "API Key", Category: "coding"},
+
+		// Subquadratic (SubQ). Base URL probed live: GET /v1/models returns 200
+		// with the subq-savant family and chat completions work with a
+		// SUBQ_API_KEY. The keys are pooled (one connection row per key, same
+		// pool_id) so a single upstream provider rotates across its accounts.
+		{Name: "Subquadratic", Domain: "subq.ai", BaseURL: "https://api.subq.ai/v1", Format: "openai", KeyLabel: "API Key", Category: "inference"},
 	}
 }
 
